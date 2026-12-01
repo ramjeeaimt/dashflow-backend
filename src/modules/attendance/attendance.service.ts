@@ -802,13 +802,17 @@ export class AttendanceService {
 
       // Detect if employee punched in on a past day but never punched out (unclosed punch)
       const isMissingCheckout = Boolean(
-        record && record.checkInTime && !record.checkOutTime && date < today
+        record && record.checkInTime && !record.checkOutTime && date < today && !record.lateDeductionWaived
       );
 
       // Precedence: a real punch beats everything, then leave, then holiday, then saturday half day, then weekend.
       let type: string;
       if (record) {
-        if (record.status === 'half-day' || isMissingCheckout || (isSaturday && saturdayPolicy === 'half_day')) {
+        if (record.status === 'half-day') {
+          type = 'half-day';
+        } else if (isMissingCheckout) {
+          type = 'half-day';
+        } else if (isSaturday && saturdayPolicy === 'half_day' && !record.lateDeductionWaived) {
           type = 'half-day';
         } else {
           type = record.status;
@@ -1391,6 +1395,104 @@ export class AttendanceService {
     attendance.lateDeductionWaivedBy = waived ? adminName : null;
     attendance.lateDeductionWaivedReason = waived ? (reason || 'Waived by Admin') : null;
     return this.attendanceRepository.save(attendance);
+  }
+
+  async adminSaveDay(
+    data: {
+      employeeId: string;
+      date: string;
+      status?: string;
+      checkInTime?: string | null;
+      checkOutTime?: string | null;
+      notes?: string;
+      lateDeductionWaived?: boolean;
+      deleteRecord?: boolean;
+    },
+    adminName: string,
+  ): Promise<Attendance | { success: boolean; message: string }> {
+    // 1. Resolve employee (support both employeeId and userId)
+    let employee = await this.employeeService.findOne(data.employeeId);
+    if (!employee) {
+      employee = await this.employeeService.findByUserId(data.employeeId);
+    }
+    if (!employee) {
+      throw new NotFoundException('Employee not found');
+    }
+
+    const dateStr = String(data.date).slice(0, 10);
+    let attendance = await this.attendanceRepository.findOne({
+      where: { employeeId: employee.id, date: dateStr as any },
+      relations: ['employee'],
+    });
+
+    if (data.deleteRecord) {
+      if (attendance) {
+        await this.attendanceRepository.remove(attendance);
+      }
+      return { success: true, message: 'Attendance record cleared' };
+    }
+
+    const formatTime = (t: string | null | undefined): string | null => {
+      if (!t || String(t).trim() === '' || String(t).trim() === '--') return null;
+      const clean = String(t).trim();
+      if (clean.length === 5) return `${clean}:00`;
+      return clean;
+    };
+
+    const formattedCheckIn = formatTime(data.checkInTime);
+    const formattedCheckOut = formatTime(data.checkOutTime);
+
+    const recordToSave: Attendance = attendance || new Attendance();
+
+    if (!attendance) {
+      recordToSave.employee = employee;
+      recordToSave.employeeId = employee.id;
+      recordToSave.date = dateStr as any;
+      recordToSave.status = data.status || 'present';
+      recordToSave.checkInTime = formattedCheckIn as any;
+      recordToSave.checkOutTime = formattedCheckOut as any;
+      recordToSave.lateDeductionWaived = Boolean(data.lateDeductionWaived);
+      recordToSave.lateDeductionWaivedBy = data.lateDeductionWaived ? adminName : null;
+      recordToSave.lateDeductionWaivedReason = data.lateDeductionWaived ? (data.notes || 'Admin manual entry') : null;
+      recordToSave.notes = data.notes ? `[Added by ${adminName}]: ${data.notes}` : `[Manual entry by ${adminName}]`;
+    } else {
+      if (data.status) recordToSave.status = data.status;
+      recordToSave.checkInTime = formattedCheckIn as any;
+      recordToSave.checkOutTime = formattedCheckOut as any;
+      if (data.lateDeductionWaived !== undefined) {
+        recordToSave.lateDeductionWaived = Boolean(data.lateDeductionWaived);
+        recordToSave.lateDeductionWaivedBy = data.lateDeductionWaived ? adminName : null;
+        recordToSave.lateDeductionWaivedReason = data.lateDeductionWaived ? (data.notes || 'Waived by Admin') : null;
+      }
+      const nowFormatted = new Intl.DateTimeFormat('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: 'Asia/Kolkata',
+      }).format(new Date());
+      const editNote = `[Edited by ${adminName} on ${nowFormatted}]: ${data.notes || 'Status/times adjusted'}`;
+      recordToSave.notes = recordToSave.notes ? `${recordToSave.notes} | ${editNote}` : editNote;
+    }
+
+    // Calculate work hours if both times are present
+    if (recordToSave.checkInTime && recordToSave.checkOutTime) {
+      const inDate = new Date(`2000-01-01 ${recordToSave.checkInTime}`);
+      const outDate = new Date(`2000-01-01 ${recordToSave.checkOutTime}`);
+      let diff = outDate.getTime() - inDate.getTime();
+      if (diff < 0) diff += 24 * 60 * 60 * 1000;
+      let workHours = diff / (1000 * 60 * 60);
+      if (workHours > 6) workHours -= 1;
+      recordToSave.workHours = Math.round(workHours * 100) / 100;
+      recordToSave.overtime = recordToSave.workHours > 8 ? Math.round((recordToSave.workHours - 8) * 100) / 100 : 0;
+    } else {
+      recordToSave.workHours = 0;
+      recordToSave.overtime = 0;
+    }
+
+    return this.attendanceRepository.save(recordToSave);
   }
 
   private formatTo12Hour(time24: string): string {

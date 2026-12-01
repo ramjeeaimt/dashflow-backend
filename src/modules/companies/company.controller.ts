@@ -24,14 +24,15 @@ export class CompanyController {
     return this.companyService.create(createCompanyDto);
   }
 
+  private isSuperAdmin(user: any) {
+    return user?.roles?.some((r) => r.name === 'Super Admin') ||
+      ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user?.email?.toLowerCase());
+  }
+
   @Get()
   @UseGuards(JwtAuthGuard)
   async findAll(@Request() req: any) {
-    const user = req.user;
-    const isSuperAdmin = user?.roles?.some(r => r.name === 'Super Admin') || 
-                         ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user?.email?.toLowerCase());
-    
-    if (!isSuperAdmin) {
+    if (!this.isSuperAdmin(req.user)) {
       throw new ForbiddenException('Super Admin access required');
     }
     
@@ -80,6 +81,23 @@ export class CompanyController {
     @Param('holidayId') holidayId: string,
   ) {
     return this.companyService.deleteHoliday(id, holidayId);
+  }
+
+  @Get('me/subscription')
+  @UseGuards(JwtAuthGuard)
+  mySubscription(@Request() req: any) {
+    const companyId = req.user?.company?.id;
+    if (!companyId) throw new ForbiddenException('This account is not attached to a company.');
+    return this.companyService.getSubscription(companyId);
+  }
+
+  @Patch(':id/subscription')
+  @UseGuards(JwtAuthGuard)
+  updateSubscription(@Param('id') id: string, @Body() body: any, @Request() req: any) {
+    if (!this.isSuperAdmin(req.user)) {
+      throw new ForbiddenException('Super Admin access required');
+    }
+    return this.companyService.updateSubscription(id, body || {});
   }
 
   @Get('id/:id')

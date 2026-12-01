@@ -126,6 +126,29 @@ export class AttendanceController {
     );
   }
 
+  @Post('admin/save-day')
+  @CheckAbilities({ action: Action.Update, subject: 'attendance' })
+  async adminSaveDay(
+    @Body()
+    body: {
+      employeeId: string;
+      date: string;
+      status?: string;
+      checkInTime?: string | null;
+      checkOutTime?: string | null;
+      notes?: string;
+      lateDeductionWaived?: boolean;
+      deleteRecord?: boolean;
+    },
+    @Request() req: any,
+  ) {
+    const adminUser = req.user;
+    const adminName = adminUser
+      ? `${adminUser.firstName || ''} ${adminUser.lastName || ''}`.trim() || adminUser.email
+      : 'Admin';
+    return this.attendanceService.adminSaveDay(body, adminName);
+  }
+
   @Patch(':id')
   @CheckAbilities({ action: Action.Update, subject: 'attendance' })
   async update(@Param('id') id: string, @Body() data: any) {

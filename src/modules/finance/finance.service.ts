@@ -479,9 +479,20 @@ export class FinanceService {
     if (employeeId) {
       whereClause.id = employeeId;
     }
-    const employees = await this.employeeRepository.find({
+    const rawEmployees = await this.employeeRepository.find({
       where: whereClause,
       relations: ['company']
+    });
+
+    // Calculate the last day of the payroll month (e.g. 2026-10-31)
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const lastDayOfMonthStr = `${year}-${String(month).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
+
+    // Filter eligible employees: new employees hired after this month must NOT be generated or listed!
+    const employees = rawEmployees.filter((emp) => {
+      if (!emp.hireDate) return true;
+      const hireDateStr = toDateString(emp.hireDate);
+      return hireDateStr <= lastDayOfMonthStr;
     });
 
     // Default payroll settings (overridden by per-company config when available)
@@ -521,11 +532,17 @@ export class FinanceService {
 
     for (const emp of employees) {
       const existing = payrollByEmployee.get(emp.id);
+      let preservedStatus: string = 'draft';
+      let preservedNotes: string | undefined = undefined;
       if (existing) {
-        if (existing.status === 'sent' || existing.status === 'paid') {
-          continue; // Skip if already finalized
+        if (!employeeId && (existing.status === 'sent' || existing.status === 'paid' || existing.status === 'hold')) {
+          continue; // Skip in bulk run if already sent, paid, or on hold
+        } else if (existing.status === 'sent' || existing.status === 'paid') {
+          continue;
         } else {
-          // Recalculate draft so updated attendance, half-day penalties, or leave adjustments apply
+          preservedStatus = existing.status;
+          preservedNotes = existing.notes || undefined;
+          // Recalculate draft/hold so updated attendance applies
           await this.payrollRepository.remove(existing);
         }
       }
@@ -561,8 +578,8 @@ export class FinanceService {
 
         const attDateStr = toDateString(att.date);
         const todayStr = new Date().toLocaleDateString('en-CA');
-        // If employee punched in on a past day but never punched out, penalize as a Half Day
-        const isMissingCheckout = att.checkInTime && !att.checkOutTime && attDateStr < todayStr;
+        // If employee punched in on a past day but never punched out, penalize as a Half Day UNLESS waived by admin
+        const isMissingCheckout = Boolean(att.checkInTime && !att.checkOutTime && attDateStr < todayStr && !att.lateDeductionWaived);
 
         if (isMissingCheckout) {
           halfDays++;
@@ -584,7 +601,13 @@ export class FinanceService {
             totalDailyUndertime += (defaultWorkingHours - hoursWorked);
           }
         }
-        if (att.status === 'half-day' && !isMissingCheckout) halfDays++;
+        if (att.status === 'half-day' && !isMissingCheckout) {
+          if (att.lateDeductionWaived) {
+            presentDays++;
+          } else {
+            halfDays++;
+          }
+        }
         if (att.status === 'leave') leaveDays++;
         if (att.status === 'absent') absentDays++;
       }
@@ -719,7 +742,8 @@ export class FinanceService {
         overtimeRate: Math.round(dynamicOvertimeRate),
         freeLeaves: Math.round(freeLeaves),
         halfDayPercent: Math.round(halfPercent),
-        status: 'draft', // Set to draft, requires manual review
+        status: preservedStatus || 'draft',
+        notes: preservedNotes || undefined,
       });
 
       await this.payrollRepository.save(payroll);
@@ -1508,6 +1532,10 @@ export class FinanceService {
 
     if (payroll.employee && (payroll.employee.status || 'active').toLowerCase() !== 'active') {
       throw new BadRequestException('Cannot send payroll email to an inactive employee. Please activate the employee first.');
+    }
+
+    if (payroll.status === 'hold') {
+      throw new BadRequestException('Cannot send salary slip email while payroll is ON HOLD. Please release the hold first.');
     }
 
     if (customNotes !== undefined) {

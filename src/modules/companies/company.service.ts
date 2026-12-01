@@ -1,8 +1,30 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { Company } from './company.entity';
-import { CreateCompanyDto } from './dto/create-company.dto';
+
+export const TRIAL_DAYS = 15;
+const PACKAGES = new Set(['trial', 'basic', 'business', 'enterprise']);
+
+export function describeSubscription(company: Company) {
+  const plan = company.plan || 'trial';
+  const endsAt = plan === 'trial' ? company.trialEndsAt : company.subscriptionEndsAt;
+  const end = endsAt ? new Date(endsAt) : null;
+  const daysLeft = end ? Math.max(0, Math.ceil((end.getTime() - Date.now()) / 86400000)) : 0;
+  let phase: 'active' | 'ending' | 'expired' = 'active';
+  if (!end || daysLeft <= 0) phase = 'expired';
+  else if (daysLeft <= 5) phase = 'ending';
+  return {
+    companyId: company.id,
+    companyName: company.name,
+    plan,
+    endsAt: end ? end.toISOString() : null,
+    daysLeft,
+    phase,
+    note: company.planNote || null,
+    trialDays: TRIAL_DAYS,
+  };
+}
 
 @Injectable()
 export class CompanyService {
@@ -12,8 +34,74 @@ export class CompanyService {
   ) { }
 
   async create(companyData: Partial<Company>): Promise<Company> {
-    const company = this.companyRepository.create(companyData);
+    const company = this.companyRepository.create({
+      ...companyData,
+      plan: companyData.plan || 'trial',
+      trialEndsAt: companyData.trialEndsAt || new Date(Date.now() + TRIAL_DAYS * 86400000),
+    });
     return this.companyRepository.save(company);
+  }
+
+  /** Companies created before trials existed get a fresh 15-day trial once. */
+  async backfillTrials(): Promise<void> {
+    const missing = await this.companyRepository.find({
+      where: [
+        { trialEndsAt: IsNull(), plan: 'trial' },
+        { trialEndsAt: IsNull(), plan: IsNull() as any },
+      ],
+    });
+    if (!missing.length) return;
+    const trialEndsAt = new Date(Date.now() + TRIAL_DAYS * 86400000);
+    for (const company of missing) {
+      company.plan = company.plan || 'trial';
+      company.trialEndsAt = trialEndsAt;
+    }
+    await this.companyRepository.save(missing);
+  }
+
+  async getSubscription(id: string) {
+    await this.backfillTrials();
+    const company = await this.findById(id);
+    if (!company) throw new NotFoundException('Company not found');
+    return describeSubscription(company);
+  }
+
+  async updateSubscription(
+    id: string,
+    body: { extraDays?: number; plan?: string; months?: number; note?: string },
+  ) {
+    const company = await this.findById(id);
+    if (!company) throw new NotFoundException('Company not found');
+    if (!company.trialEndsAt) {
+      company.plan = company.plan || 'trial';
+      company.trialEndsAt = new Date(Date.now() + TRIAL_DAYS * 86400000);
+    }
+
+    const extraDays = Math.max(0, Math.round(Number(body.extraDays) || 0));
+    const plan = body.plan ? String(body.plan).toLowerCase() : undefined;
+    if (plan && !PACKAGES.has(plan)) {
+      throw new BadRequestException('Unknown package');
+    }
+
+    if (plan && plan !== 'trial') {
+      const months = Math.max(1, Math.round(Number(body.months) || 12));
+      const currentEnd = company.subscriptionEndsAt ? new Date(company.subscriptionEndsAt) : null;
+      const start = currentEnd && currentEnd.getTime() > Date.now() ? currentEnd : new Date();
+      const next = new Date(start);
+      next.setMonth(next.getMonth() + months);
+      if (extraDays) next.setDate(next.getDate() + extraDays);
+      company.plan = plan;
+      company.subscriptionEndsAt = next;
+    } else if (extraDays || plan === 'trial') {
+      const currentEnd = company.trialEndsAt ? new Date(company.trialEndsAt) : new Date();
+      const start = currentEnd.getTime() > Date.now() ? currentEnd : new Date();
+      company.plan = 'trial';
+      company.trialEndsAt = new Date(start.getTime() + extraDays * 86400000);
+    }
+
+    if (body.note !== undefined) company.planNote = body.note || null;
+    await this.companyRepository.save(company);
+    return describeSubscription(company);
   }
 
   async findByEmail(email: string): Promise<Company | null> {
@@ -21,6 +109,7 @@ export class CompanyService {
   }
 
   async findAll(includeDeleted = false): Promise<Company[]> {
+    await this.backfillTrials();
     const findOptions = {
       relations: ['users', 'users.roles'],
     };

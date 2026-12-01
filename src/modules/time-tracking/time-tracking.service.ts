@@ -2,10 +2,24 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TimeEntry } from './time-entry.entity';
+import { Employee } from '../employees/employee.entity';
 
 /** IST calendar-day string, used to bucket entries by "today". */
 function istDate(date: Date = new Date()): string {
   return date.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+const ADMIN_ROLE_NAMES = new Set(['ADMIN', 'ADMINISTRATION', 'SUPER ADMIN', 'SUPERADMIN']);
+
+/** Workspace owners are not part of the employee monitoring roster. */
+function isWorkspaceAdmin(employee: Employee): boolean {
+  const roleField = (employee.role || '').trim().toUpperCase();
+  if (ADMIN_ROLE_NAMES.has(roleField)) return true;
+  const code = (employee.employeeCode || '').trim().toUpperCase();
+  if (code.startsWith('ADM-')) return true;
+  return (employee.user?.roles || []).some((role) =>
+    ADMIN_ROLE_NAMES.has((role.name || '').trim().toUpperCase()),
+  );
 }
 
 /** Minutes between two instants, floored at 0. */
@@ -18,6 +32,8 @@ export class TimeTrackingService {
   constructor(
     @InjectRepository(TimeEntry)
     private readonly timeEntryRepository: Repository<TimeEntry>,
+    @InjectRepository(Employee)
+    private readonly employeeRepository: Repository<Employee>,
   ) {}
 
   async startTimer(data: Partial<TimeEntry>) {
@@ -161,21 +177,34 @@ export class TimeTrackingService {
   }
 
   /**
-   * Per-employee "today" view for the monitoring dashboard: who has an active
-   * timer, how long they've tracked today, and what they're working on.
+   * Per-employee "today" view for the monitoring dashboard.
+   * The roster is active employees only (employment status and login), so
+   * inactive people never reach the client. People with no time still appear.
    */
   async teamSummary(companyId: string): Promise<any[]> {
+    if (!companyId) return [];
+
+    const employees = (await this.employeeRepository
+      .createQueryBuilder('employee')
+      .innerJoinAndSelect('employee.user', 'user')
+      .leftJoinAndSelect('user.roles', 'roles')
+      .leftJoinAndSelect('employee.department', 'department')
+      .where('employee.companyId = :companyId', { companyId })
+      .andWhere('employee.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere("LOWER(COALESCE(employee.status, 'active')) = 'active'")
+      .andWhere('user.isActive = :userActive', { userActive: true })
+      .orderBy('user.firstName', 'ASC')
+      .addOrderBy('user.lastName', 'ASC')
+      .getMany()).filter((emp) => !isWorkspaceAdmin(emp));
+
     const today = istDate();
     const entries = await this.findAll({ companyId });
     const byEmployee = new Map<string, any>();
 
     for (const e of entries) {
-      const emp = e.employee;
-      if (!emp) continue;
-      if (!byEmployee.has(emp.id)) {
-        byEmployee.set(emp.id, {
-          employeeId: emp.id,
-          name: emp.user ? `${emp.user.firstName || ''} ${emp.user.lastName || ''}`.trim() : 'Unknown',
+      if (!e.employeeId) continue;
+      if (!byEmployee.has(e.employeeId)) {
+        byEmployee.set(e.employeeId, {
           todayMinutes: 0,
           active: false,
           activeSince: null as string | null,
@@ -183,7 +212,7 @@ export class TimeTrackingService {
           lastActivity: null as Date | null,
         });
       }
-      const row = byEmployee.get(emp.id);
+      const row = byEmployee.get(e.employeeId);
       const day = istDate(new Date(e.startTime));
       const mins = e.durationMinutes ?? (e.endTime ? minutesBetween(new Date(e.startTime), new Date(e.endTime)) : minutesBetween(new Date(e.startTime), new Date()));
       if (day === today) row.todayMinutes += mins;
@@ -196,9 +225,23 @@ export class TimeTrackingService {
       if (!row.lastActivity || start > row.lastActivity) row.lastActivity = start;
     }
 
-    return [...byEmployee.values()].map((r) => ({
-      ...r,
-      todayHours: Math.round((r.todayMinutes / 60) * 100) / 100,
-    }));
+    return employees.map((emp) => {
+      const track = byEmployee.get(emp.id);
+      const name = `${emp.user?.firstName || ''} ${emp.user?.lastName || ''}`.trim() || 'Unknown';
+      return {
+        employeeId: emp.id,
+        name,
+        department: emp.department?.name || null,
+        avatar: emp.avatar || null,
+        employeeType: emp.employeeType || 'office',
+        workFromHome: !!emp.workFromHome,
+        todayMinutes: track?.todayMinutes || 0,
+        todayHours: Math.round(((track?.todayMinutes || 0) / 60) * 100) / 100,
+        active: track?.active || false,
+        activeSince: track?.activeSince || null,
+        currentTask: track?.currentTask || null,
+        lastActivity: track?.lastActivity || null,
+      };
+    });
   }
 }

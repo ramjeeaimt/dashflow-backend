@@ -230,9 +230,22 @@ export class EmployeeService {
       });
     }
 
-    if (filters?.status) {
+    const requestedStatus = filters?.status ? String(filters.status).toLowerCase() : '';
+    // Lists omit inactive and terminated people unless a status is asked for.
+    // A direct userId lookup still returns that person.
+    const normalizedStatus = requestedStatus.replace(/[-_\s]/g, '');
+    if (requestedStatus && requestedStatus !== 'all') {
       console.log('[EmployeeService] Filtering by status (Case-Insensitive):', filters.status);
-      query.andWhere('LOWER(employee.status) = LOWER(:status)', { status: filters.status });
+      query.andWhere(
+        "REPLACE(REPLACE(REPLACE(LOWER(employee.status), '-', ''), '_', ''), ' ', '') = :status",
+        { status: normalizedStatus },
+      );
+    } else if (requestedStatus !== 'all' && !filters?.userId) {
+      query.andWhere(
+        "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(employee.status, 'active')), '-', ''), '_', ''), ' ', '') NOT IN (:...hiddenStatuses)",
+        { hiddenStatuses: ['inactive', 'terminated'] },
+      );
+      query.andWhere('(user.id IS NULL OR user.isActive = :userActive)', { userActive: true });
     }
 
     if (filters?.excludeInterns === 'true' || filters?.excludeInterns === true) {

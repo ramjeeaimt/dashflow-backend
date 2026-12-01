@@ -169,6 +169,19 @@ export class Company {
   @Column({ nullable: true })
   rewardDescription: string; // what the employee earns (e.g. "Gift voucher ₹500")
 
+  // ── Subscription (manual billing, no payment gateway) ──────────────
+  @Column({ default: 'trial' })
+  plan: string; // trial | basic | business | enterprise
+
+  @Column({ type: 'timestamptz', nullable: true })
+  trialEndsAt: Date;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  subscriptionEndsAt: Date;
+
+  @Column({ type: 'text', nullable: true })
+  planNote: string | null;
+
   @Column({ default: 'active' })
   status: string; // active, blocked
 
