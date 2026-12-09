@@ -9,6 +9,7 @@ import * as fs from 'fs';
 
 const STATIC_ALLOWED_ORIGINS = [
   'https://dashflow-frontend.vercel.app',
+  'https://dashflow.difmo.com',
   'https://dashflow-backend.vercel.app',
   'https://difmo-crm-frontend.vercel.app',
   'https://difmo-crm-backend.vercel.app',
@@ -41,6 +42,10 @@ export function setupApp(app: INestApplication) {
     }),
   );
   app.use(compression());
+
+  // Saved document designs (letters, policies, proposals) can pass Express's
+  // 100 kB default; the documents service caps a design at 3 MB itself.
+  (app as any).useBodyParser?.('json', { limit: '5mb' });
 
   app.useGlobalPipes(
     new ValidationPipe({

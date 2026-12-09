@@ -32,9 +32,10 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   const port = parseInt(process.env.PORT ?? '5002', 10);
+  const host = process.env.HOST ?? '0.0.0.0';
   try {
-    await app.listen(port);
-    logger.log(`API listening on port ${port}`);
+    await app.listen(port, host);
+    logger.log(`API listening on http://${host}:${port}`);
   } catch (err: any) {
     if (err?.code === 'EADDRINUSE') {
       const fallbackPort = port + 1;
