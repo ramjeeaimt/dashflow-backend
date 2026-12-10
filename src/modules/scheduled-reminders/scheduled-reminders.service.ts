@@ -30,6 +30,22 @@ export class ScheduledRemindersService {
     return `${first} ${last}`.trim() || 'An employee';
   }
 
+  /** Push greeting to the employee themself. */
+  private async wishEmployee(emp: Employee, title: string, message: string, kind: string) {
+    if (!emp.userId || !emp.companyId) return;
+    await this.notifications
+      .send({
+        title,
+        message,
+        type: 'push',
+        recipientFilter: 'employees',
+        recipientIds: [emp.userId],
+        companyId: emp.companyId,
+        metadata: { type: kind, employeeId: emp.id },
+      } as any)
+      .catch((e) => this.logger.error(`${kind} failed for ${emp.id}: ${e?.message}`));
+  }
+
   private monthsCompleted(hire: Date, today: Date): number {
     let months =
       (today.getFullYear() - hire.getFullYear()) * 12 +
@@ -68,6 +84,7 @@ export class ScheduledRemindersService {
                 metadata: { type: 'birthday', employeeId: emp.id },
               })
               .catch((e) => this.logger.error(`Birthday notify failed for ${emp.id}: ${e?.message}`));
+            await this.wishEmployee(emp, '🎂 Happy birthday!', `Wishing you a wonderful year ahead, ${emp.user?.firstName || ''}!`.replace(', !', '!'), 'birthday-wish');
           }
         }
 
@@ -89,7 +106,29 @@ export class ScheduledRemindersService {
                   metadata: { type: 'work-anniversary', employeeId: emp.id, months },
                 })
                 .catch((e) => this.logger.error(`Anniversary notify failed for ${emp.id}: ${e?.message}`));
+              // Whole years: thank the employee too
+              if (months % 12 === 0) {
+                await this.wishEmployee(emp, '🎉 Happy work anniversary!', `Thank you for ${months / 12} year(s) with us. Here's to many more!`, 'anniversary-wish');
+              }
             }
+          }
+        }
+
+        // --- Probation ends in 7 days: remind HR to confirm or extend ---
+        if (emp.probationEndDate && emp.confirmationStatus !== 'confirmed') {
+          const end = new Date(`${String(emp.probationEndDate).slice(0, 10)}T00:00:00`);
+          const days = Math.round((end.getTime() - new Date(today.getFullYear(), tMonth, tDate).getTime()) / 86400000);
+          if (days === 7) {
+            await this.notifications
+              .send({
+                title: '📝 Probation ending soon',
+                message: `${this.fullName(emp)}'s probation ends on ${String(emp.probationEndDate).slice(0, 10)}. Confirm or extend it from their profile.`,
+                type: 'both',
+                recipientFilter: 'admin',
+                companyId: emp.companyId,
+                metadata: { type: 'probation-ending', employeeId: emp.id },
+              })
+              .catch((e) => this.logger.error(`Probation notify failed for ${emp.id}: ${e?.message}`));
           }
         }
       }

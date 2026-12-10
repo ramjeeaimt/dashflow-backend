@@ -10,9 +10,10 @@ import { MailModule } from '../mail/mail.module';
 
 import { Attendance } from '../attendance/attendance.entity';
 import { LeaveListener } from './listeners/leave.listener';
+import { HrModule } from '../hr/hr.module';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([Leave, Employee, Attendance]), NotificationsModule, MailModule],
+  imports: [TypeOrmModule.forFeature([Leave, Employee, Attendance]), NotificationsModule, MailModule, HrModule],
   controllers: [LeavesController],
   providers: [LeavesService, EmailService, LeaveListener],
   exports: [LeavesService, EmailService],

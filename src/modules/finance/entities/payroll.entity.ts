@@ -125,6 +125,43 @@ export class Payroll {
   @Column({ type: 'text', nullable: true })
   customEmailBodyHtml: string;
 
+  // ── Salary hold ─────────────────────────────────────────────────────
+  // Part (or all) of this month's net salary is kept back and paid later.
+  //  - exit_final:       final month(s) of a leaving employee, paid
+  //                      `holdReleaseDays` after their last working day
+  //  - joining_security: N days of salary kept from the joining month,
+  //                      paid back after the employee exits
+  //  - manual:           an admin put the payslip on hold
+  @Column({ type: 'varchar', nullable: true })
+  holdType: 'exit_final' | 'joining_security' | 'manual' | null;
+
+  // Amount kept back. Equals netSalary for a full hold, less for a part hold.
+  @Column({ type: 'float', default: 0 })
+  heldAmount: number;
+
+  // Earliest day the held amount may be paid. Null while not yet known
+  // (e.g. joining security of someone who still works here).
+  @Column({ type: 'date', nullable: true })
+  holdReleaseDate: string | null;
+
+  // Day the held amount was actually paid out.
+  @Column({ type: 'date', nullable: true })
+  holdReleasedOn: string | null;
+
+  // ── Statutory deductions and extras (hr module) ──
+  @Column({ type: 'float', default: 0 }) pfEmployee: number;
+  @Column({ type: 'float', default: 0 }) pfEmployer: number;
+  @Column({ type: 'float', default: 0 }) esiEmployee: number;
+  @Column({ type: 'float', default: 0 }) esiEmployer: number;
+  @Column({ type: 'float', default: 0 }) professionalTax: number;
+  @Column({ type: 'float', default: 0 }) tds: number;
+  @Column({ type: 'float', default: 0 }) loanRecovery: number;
+  @Column({ type: 'float', default: 0 }) reimbursement: number;
+
+  /** Earnings split (basic / HRA / allowances) and how each deduction was worked out. */
+  @Column({ type: 'jsonb', nullable: true })
+  statutory: Record<string, any> | null;
+
   @CreateDateColumn()
   createdAt: Date;
 

@@ -9,7 +9,9 @@ import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
 import { User } from '../users/user.entity';
 import { Leave } from '../leaves/leave.entity';
+import { EmployeeExit } from '../offboarding/employee-exit.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PayrollExtrasService } from '../hr/payroll-extras.service';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 let chromium: any;
@@ -25,6 +27,24 @@ function toDateString(value: Date | string): string {
   if (typeof value === 'string') return value.slice(0, 10);
   return value.toLocaleDateString('en-CA');
 }
+
+function addDaysIso(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+// "Today" in IST, matching how the rest of the app treats dates
+const todayIst = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+// Exits whose last working day is fixed: still serving notice, or gone.
+const DECIDED_EXIT_STATUSES = ['notice_period', 'completed'];
+// Employee statuses an exit leaves behind (see OffboardingService.complete).
+const EXITED_EMPLOYEE_STATUSES = ['inactive', 'terminated'];
+// Hold types the generator sets itself, so it recomputes them on regenerate.
+const AUTO_HOLD_TYPES = ['exit_final', 'joining_security'];
+
+export type SalaryHoldState = 'until_exit' | 'waiting' | 'due' | 'no_date' | 'released';
 
 @Injectable()
 export class FinanceService {
@@ -50,7 +70,14 @@ export class FinanceService {
     @InjectRepository(Leave)
     private readonly leaveRepository: Repository<Leave>,
 
+    // Read-only: last working day of leaving employees (owned by offboarding)
+    @InjectRepository(EmployeeExit)
+    private readonly exitRepository: Repository<EmployeeExit>,
+
     private readonly notificationsService: NotificationsService,
+
+    // Statutory deductions, loan recovery, claim reimbursement (hr module)
+    private readonly payrollExtras: PayrollExtrasService,
 
   ) { }
 
@@ -72,6 +99,108 @@ export class FinanceService {
     // Convert to USD first, then to target
     const inUsd = amount / fromRate;
     return parseFloat((inUsd * toRate).toFixed(2));
+  }
+
+  // ── Exits & salary hold helpers ──────────────────────────────────────
+
+  /** Latest decided exit (with a last working day) per employee. */
+  private async decidedExitsByEmployee(employeeIds: string[]): Promise<Map<string, EmployeeExit>> {
+    const map = new Map<string, EmployeeExit>();
+    if (!employeeIds.length) return map;
+    const exits = await this.exitRepository.find({
+      where: { employeeId: In(employeeIds), status: In(DECIDED_EXIT_STATUSES) },
+      order: { createdAt: 'ASC' },
+    });
+    // ASC order + overwrite = the newest exit wins
+    for (const e of exits) if (e.lastWorkingDay) map.set(e.employeeId, e);
+    return map;
+  }
+
+  private isExitedStatus(status?: string | null) {
+    return EXITED_EMPLOYEE_STATUSES.includes(String(status || 'active').toLowerCase());
+  }
+
+  /**
+   * Payslips may be sent to active employees, and to people who left through
+   * the exit process (their final salary is still owed). Anyone else who was
+   * switched off by hand stays blocked.
+   */
+  private async assertCanSendTo(employee?: Employee | null) {
+    if (!employee) return;
+    const status = String(employee.status || 'active').toLowerCase();
+    if (status === 'active') return;
+    if (this.isExitedStatus(status)) {
+      const exits = await this.decidedExitsByEmployee([employee.id]);
+      if (exits.has(employee.id)) return;
+    }
+    throw new BadRequestException('Cannot send payslip to an inactive employee. Please activate the employee first.');
+  }
+
+  /**
+   * Hold that the company policy puts on a freshly generated payslip.
+   * Returns null when no policy hold applies.
+   */
+  private policyHold(
+    emp: Employee,
+    exit: EmployeeExit | undefined,
+    month: number,
+    year: number,
+    netSalary: number,
+    perDay: number,
+  ): Pick<Payroll, 'holdType' | 'heldAmount' | 'holdReleaseDate'> | null {
+    const company: any = emp.company || {};
+    const releaseDays = Number(company.holdReleaseDays ?? 45);
+
+    // Final month(s) of a leaving employee: hold the full payslip
+    const exitHoldMonths = Number(company.exitHoldMonths) || 0;
+    if (exitHoldMonths > 0 && exit?.lastWorkingDay) {
+      const [ly, lm] = exit.lastWorkingDay.split('-').map(Number);
+      const lwdIdx = ly * 12 + lm;
+      const idx = year * 12 + month;
+      if (idx <= lwdIdx && idx > lwdIdx - exitHoldMonths) {
+        return {
+          holdType: 'exit_final',
+          heldAmount: netSalary,
+          holdReleaseDate: addDaysIso(exit.lastWorkingDay, releaseDays),
+        };
+      }
+    }
+
+    // Joining month: keep N days of salary as security
+    const joiningHoldDays = Number(company.joiningHoldDays) || 0;
+    if (joiningHoldDays > 0 && emp.hireDate) {
+      const [hy, hm] = toDateString(emp.hireDate).split('-').map(Number);
+      if (hy === year && hm === month) {
+        const held = Math.min(netSalary, Math.round(perDay * joiningHoldDays));
+        if (held > 0) {
+          return {
+            holdType: 'joining_security',
+            heldAmount: held,
+            holdReleaseDate: exit?.lastWorkingDay ? addDaysIso(exit.lastWorkingDay, releaseDays) : null,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Release date of a hold, filling in the exit date when it became known later. */
+  private resolveReleaseDate(p: Payroll, exit: EmployeeExit | undefined, releaseDays: number): string | null {
+    if (p.holdReleaseDate) return toDateString(p.holdReleaseDate as any);
+    if (p.holdType === 'joining_security' && exit?.lastWorkingDay) {
+      return addDaysIso(exit.lastWorkingDay, releaseDays);
+    }
+    return null;
+  }
+
+  private holdState(p: Payroll, releaseDate: string | null, today: string): SalaryHoldState {
+    if (p.holdReleasedOn) return 'released';
+    if (releaseDate) return releaseDate <= today ? 'due' : 'waiting';
+    return p.holdType === 'joining_security' ? 'until_exit' : 'no_date';
+  }
+
+  private hasOpenHold(p: Payroll) {
+    return p.status === 'hold' || (Number(p.heldAmount) > 0 && !p.holdReleasedOn);
   }
 
   private async syncProjectPayment(projectId: string) {
@@ -212,7 +341,7 @@ export class FinanceService {
     month?: number,
     year?: number,
     companyId?: string,
-    opts?: { page?: number; limit?: number; finalizedOnly?: boolean },
+    opts?: { page?: number; limit?: number; finalizedOnly?: boolean; includeExited?: boolean },
   ): Promise<Payroll[]> {
 
     const query = this.payrollRepository.createQueryBuilder('payroll')
@@ -229,11 +358,16 @@ export class FinanceService {
       }));
     }
 
-    // Do not return records for inactive or soft-deleted employees (will show when made active)
-    query.andWhere('LOWER(COALESCE(employee.status, :defStatus)) = :activeStatus', {
-      defStatus: 'active',
-      activeStatus: 'active',
-    });
+    // Company-wide lists show active employees only, unless exited people are
+    // asked for. One person's history (employeeId given) is always returned,
+    // so payslips of someone who left stay viewable on their profile.
+    const singleEmployee = Boolean(employeeId && employeeId !== 'undefined');
+    if (!singleEmployee && !opts?.includeExited) {
+      query.andWhere('LOWER(COALESCE(employee.status, :defStatus)) = :activeStatus', {
+        defStatus: 'active',
+        activeStatus: 'active',
+      });
+    }
     query.andWhere('(employee.isDeleted IS FALSE OR employee.isDeleted IS NULL)');
 
     // 3. Employee Case: Filter by Employee (User ID or Profile ID)
@@ -474,8 +608,13 @@ export class FinanceService {
 
 
   async generateMonthlyPayroll(month: number, year: number, companyId: string, employeeId?: string) {
-    // Only generate payroll for active, non-deleted employees
-    const whereClause: any = { companyId, isDeleted: false, status: In(['active', 'Active']) };
+    // Active employees, plus people who left through the exit process: their
+    // final month is still payable up to the last working day.
+    const whereClause: any = {
+      companyId,
+      isDeleted: false,
+      status: In(['active', 'Active', 'inactive', 'Inactive', 'terminated', 'Terminated']),
+    };
     if (employeeId) {
       whereClause.id = employeeId;
     }
@@ -484,15 +623,22 @@ export class FinanceService {
       relations: ['company']
     });
 
-    // Calculate the last day of the payroll month (e.g. 2026-10-31)
+    // Calculate the first and last day of the payroll month (e.g. 2026-10-01 .. 2026-10-31)
     const daysInMonth = new Date(year, month, 0).getDate();
+    const firstDayOfMonthStr = `${year}-${String(month).padStart(2, '0')}-01`;
     const lastDayOfMonthStr = `${year}-${String(month).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
 
-    // Filter eligible employees: new employees hired after this month must NOT be generated or listed!
+    const exitByEmployee = await this.decidedExitsByEmployee(rawEmployees.map((e) => e.id));
+
     const employees = rawEmployees.filter((emp) => {
-      if (!emp.hireDate) return true;
-      const hireDateStr = toDateString(emp.hireDate);
-      return hireDateStr <= lastDayOfMonthStr;
+      // New employees hired after this month must NOT be generated or listed!
+      if (emp.hireDate && toDateString(emp.hireDate) > lastDayOfMonthStr) return false;
+      // Nobody is paid for months that start after their last working day
+      const lwd = exitByEmployee.get(emp.id)?.lastWorkingDay;
+      if (lwd && lwd < firstDayOfMonthStr) return false;
+      // Exited employees only when an exit record says when they left
+      if (this.isExitedStatus(emp.status)) return Boolean(lwd);
+      return true;
     });
 
     // Default payroll settings (overridden by per-company config when available)
@@ -517,6 +663,13 @@ export class FinanceService {
         ])
       : [[], [], []];
     const payrollByEmployee = new Map(existingPayrolls.map((p) => [p.employeeId, p]));
+    // Draft payslips about to be recalculated give back their loan recoveries
+    // and claim links first, so the month's figures below start clean.
+    for (const p of existingPayrolls) {
+      const keep = p.status === 'sent' || p.status === 'paid' || (!employeeId && p.status === 'hold');
+      if (!keep) await this.payrollExtras.rollbackExtras(p.id);
+    }
+    const hrMonth = await this.payrollExtras.monthContext(companyId, month, year, employeeIds);
     const attendanceByEmployee = new Map<string, typeof allAttendance>();
     for (const att of allAttendance) {
       const list = attendanceByEmployee.get(att.employeeId);
@@ -534,6 +687,7 @@ export class FinanceService {
       const existing = payrollByEmployee.get(emp.id);
       let preservedStatus: string = 'draft';
       let preservedNotes: string | undefined = undefined;
+      let preservedHold: Pick<Payroll, 'holdType' | 'heldAmount' | 'holdReleaseDate'> | null = null;
       if (existing) {
         if (!employeeId && (existing.status === 'sent' || existing.status === 'paid' || existing.status === 'hold')) {
           continue; // Skip in bulk run if already sent, paid, or on hold
@@ -542,6 +696,17 @@ export class FinanceService {
         } else {
           preservedStatus = existing.status;
           preservedNotes = existing.notes || undefined;
+          if (existing.status === 'hold' && !AUTO_HOLD_TYPES.includes(existing.holdType as string)) {
+            // A hold an admin placed survives recalculation
+            preservedHold = {
+              holdType: existing.holdType || 'manual',
+              heldAmount: existing.heldAmount,
+              holdReleaseDate: existing.holdReleaseDate,
+            };
+          } else if (existing.status === 'hold') {
+            // Policy holds are recomputed below (e.g. the exit was withdrawn)
+            preservedStatus = 'draft';
+          }
           // Recalculate draft/hold so updated attendance applies
           await this.payrollRepository.remove(existing);
         }
@@ -613,6 +778,10 @@ export class FinanceService {
       }
 
       let overtimeHours = Math.max(0, totalDailyOvertime - totalDailyUndertime);
+      // Company setting: pay only overtime that a manager / HR approved
+      if (hrMonth.settings.overtimeRequiresApproval) {
+        overtimeHours = hrMonth.overtimeHours.get(emp.id) ?? 0;
+      }
 
       const basicSalary = Number(this.parseSalary(emp.salary)) || 0;
 
@@ -708,11 +877,15 @@ export class FinanceService {
         allowanceAmount = 0; // No allowance if completely absent
       }
 
-      const netSalary = Number(baseAfterDeduction + overtimePay + allowanceAmount) || 0;
+      // PF / ESI / PT / TDS on what was earned, loan instalments, claim refunds
+      const earnedRatio = basicSalary > 0 ? baseAfterDeduction / basicSalary : 0;
+      const extras = this.payrollExtras.computeExtras(hrMonth, emp, { gross: basicSalary, earnedRatio });
+      const grossPay = Number(baseAfterDeduction + overtimePay + allowanceAmount) || 0;
+      const netSalary = Math.max(0, grossPay - extras.totalDeductions + extras.reimbursement);
 
       totalBasic += basicSalary;
       totalNet += netSalary;
-      totalDeduction += leaveDeduction + totalHalfDeduction;
+      totalDeduction += leaveDeduction + totalHalfDeduction + extras.totalDeductions;
 
       // Save payroll record as a draft
       const payroll = this.payrollRepository.create({
@@ -720,7 +893,16 @@ export class FinanceService {
         companyId: emp.companyId,
         basicSalary: Math.round(basicSalary),
         allowances: Math.round(allowanceAmount),
-        deductions: Math.round(leaveDeduction + totalHalfDeduction),
+        deductions: Math.round(leaveDeduction + totalHalfDeduction + extras.totalDeductions),
+        pfEmployee: extras.pfEmployee,
+        pfEmployer: extras.pfEmployer,
+        esiEmployee: extras.esiEmployee,
+        esiEmployer: extras.esiEmployer,
+        professionalTax: extras.professionalTax,
+        tds: extras.tds,
+        loanRecovery: extras.loanRecovery,
+        reimbursement: extras.reimbursement,
+        statutory: extras.statutory,
         leaveDeduction: Math.round(leaveDeduction),
         halfDeduction: Math.round(totalHalfDeduction),
         lateCount: lateDays,
@@ -746,7 +928,21 @@ export class FinanceService {
         notes: preservedNotes || undefined,
       });
 
+      const roundedNet = Math.round(netSalary);
+      const hold =
+        preservedHold ??
+        this.policyHold(emp, exitByEmployee.get(emp.id), month, year, roundedNet, perDay);
+      if (hold) {
+        payroll.holdType = hold.holdType;
+        // A manual hold is always the full payslip; keep it in step with the new net
+        payroll.heldAmount = hold.holdType === 'manual' ? roundedNet : hold.heldAmount;
+        payroll.holdReleaseDate = hold.holdReleaseDate;
+        // Full holds block the whole payslip; joining security is a part hold
+        if (hold.holdType !== 'joining_security') payroll.status = 'hold';
+      }
+
       await this.payrollRepository.save(payroll);
+      await this.payrollExtras.commitExtras(payroll, extras);
 
       payrolls.push({
         employeeId: emp.id,
@@ -805,8 +1001,9 @@ export class FinanceService {
 
     if (!payroll) throw new NotFoundException('Payroll not found');
 
-    if (payroll.employee && (payroll.employee.status || 'active').toLowerCase() !== 'active') {
-      throw new BadRequestException('Cannot send payslip to an inactive employee. Please activate the employee first.');
+    await this.assertCanSendTo(payroll.employee);
+    if (payroll.status === 'hold') {
+      throw new BadRequestException('This salary is ON HOLD. Release the hold before sending the payslip.');
     }
 
     // Ensure all placeholders ([Employee Name], [Payslip ID], [Month Year], etc.) are dynamically interpolated
@@ -1093,8 +1290,9 @@ export class FinanceService {
     const netPayable = extractVal('netPayable', dbNetSalary);
 
     const lwp = extractVal('lwp', '0');
-    const pf = extractVal('pf', '-');
-    const profTax = extractVal('profTax', '-');
+    const money = (n: any) => (Number(n) ? String(Math.round(Number(n))) : '-');
+    const pf = extractVal('pf', money(payroll.pfEmployee));
+    const profTax = extractVal('profTax', money(payroll.professionalTax));
     const remark = extractVal('remark', '-');
 
     // Layout
@@ -1198,12 +1396,28 @@ export class FinanceService {
     currentY = drawRow(currentY, 'Overtime', overtime);
     currentY = drawRow(currentY, 'Deductions', deductions);
     currentY = drawRow(currentY, 'Net Payable Salary', netPayable);
+    // Part hold (joining security): show what is kept back and what is paid now
+    const partHeld = payroll.holdType === 'joining_security' ? Number(payroll.heldAmount) || 0 : 0;
+    if (partHeld > 0) {
+      currentY = drawRow(
+        currentY,
+        payroll.holdReleasedOn ? 'Security Held (released)' : 'Security Held (paid after exit)',
+        Math.round(partHeld),
+      );
+      if (!payroll.holdReleasedOn) {
+        currentY = drawRow(currentY, 'Paid This Month', Math.max(0, Math.round(dbNetSalary - partHeld)));
+      }
+    }
 
     // Deduction Breakdown
     currentY = drawRow(currentY, 'Deduction Breakdown', 'Amount (INR)', false, true);
     currentY = drawRow(currentY, 'Leave Without Pay (LWP)', lwp);
     currentY = drawRow(currentY, 'Provident Fund', pf);
     currentY = drawRow(currentY, 'Professional Tax', profTax);
+    if (Number(payroll.esiEmployee)) currentY = drawRow(currentY, 'ESI', Math.round(payroll.esiEmployee));
+    if (Number(payroll.tds)) currentY = drawRow(currentY, 'Income Tax (TDS)', Math.round(payroll.tds));
+    if (Number(payroll.loanRecovery)) currentY = drawRow(currentY, 'Loan / Advance Recovery', Math.round(payroll.loanRecovery));
+    if (Number(payroll.reimbursement)) currentY = drawRow(currentY, 'Expense Reimbursement (added)', Math.round(payroll.reimbursement));
     currentY = drawRow(currentY, 'Remark:', remark);
 
     // Signature Row
@@ -1237,6 +1451,9 @@ export class FinanceService {
     });
 
     if (!payroll) throw new NotFoundException('Payroll not found');
+    if (payroll.status === 'hold') {
+      throw new BadRequestException('This salary is ON HOLD. Release the hold before marking it paid.');
+    }
 
     payroll.status = 'paid';
     const updated = await this.payrollRepository.save(payroll);
@@ -1246,7 +1463,9 @@ export class FinanceService {
         relations: ['user']
       });
       if (emp && emp.userId) {
-        const netSal = this.parseSalary(payroll.netSalary);
+        // A part hold (joining security) is paid later, not now
+        const stillHeld = payroll.holdReleasedOn ? 0 : Number(payroll.heldAmount) || 0;
+        const netSal = Math.max(0, this.parseSalary(payroll.netSalary) - stillHeld);
         console.log(`[FinanceService] Notifying employee ${emp.id} of payroll payment. Amount: ${netSal}`);
         this.notificationsService.send({
           title: 'Difmo Pvt Ltd: Salary Disbursed',
@@ -1417,6 +1636,156 @@ export class FinanceService {
     return this.payrollRepository.findOne({ where: { id }, relations: ['employee', 'employee.user'] });
   }
 
+  // ── Salary holds ──────────────────────────────────────────────────────
+
+  /** Throws unless the held amount may be paid now (or `force` is set). */
+  private async assertReleasable(payroll: Payroll, force: boolean) {
+    if (force) return;
+    const company = await this.companyRepository.findOne({ where: { id: payroll.companyId } });
+    const releaseDays = Number(company?.holdReleaseDays ?? 45);
+    const exit = (await this.decidedExitsByEmployee([payroll.employeeId])).get(payroll.employeeId);
+    const releaseDate = this.resolveReleaseDate(payroll, exit, releaseDays);
+    const today = todayIst();
+    if (releaseDate && releaseDate > today) {
+      throw new BadRequestException(
+        `This held salary is payable from ${releaseDate} (${releaseDays} days after the last working day). Choose "release early" to pay it now.`,
+      );
+    }
+    if (!releaseDate && payroll.holdType === 'joining_security') {
+      throw new BadRequestException(
+        'This joining security is held until the employee leaves. Choose "release early" to pay it now.',
+      );
+    }
+  }
+
+  /**
+   * Pay out a held amount. A full hold moves the payslip to `status`
+   * (draft for review, or paid); a part hold keeps the payslip status.
+   */
+  async releaseHold(
+    id: string,
+    body: { status?: 'draft' | 'paid'; notes?: string; force?: boolean },
+    user: any,
+  ) {
+    const payroll = await this.payrollRepository.findOne({ where: { id }, relations: ['employee', 'employee.user'] });
+    if (!payroll) throw new NotFoundException('Payroll not found');
+    if (!this.hasOpenHold(payroll)) throw new BadRequestException('This payslip has no salary on hold');
+    await this.assertReleasable(payroll, Boolean(body?.force));
+
+    const today = todayIst();
+    const adminName = [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() || user?.email || 'Admin';
+    const target = body?.status === 'paid' ? 'paid' : 'draft';
+    const entry = `[Held salary ₹${Math.round(Number(payroll.heldAmount) || 0)} released by ${adminName} on ${today}]${
+      body?.force ? ' (released early)' : ''
+    }${body?.notes ? ` | Notes: ${String(body.notes).trim()}` : ''}`;
+
+    const wasFullHold = payroll.status === 'hold';
+    payroll.holdReleasedOn = today;
+    payroll.notes = payroll.notes ? `${payroll.notes} | ${entry}` : entry;
+    if (wasFullHold) payroll.status = 'draft';
+    await this.payrollRepository.save(payroll);
+
+    // markPayrollPaid sets 'paid' and tells the employee the amount
+    if (wasFullHold && target === 'paid') return this.markPayrollPaid(id);
+
+    // Part hold paid out separately: tell the employee
+    if (!wasFullHold && payroll.employee?.userId) {
+      try {
+        await this.notificationsService.send({
+          title: 'Held salary released',
+          message: `₹${Math.round(Number(payroll.heldAmount) || 0)} held from your ${payroll.month}/${payroll.year} salary has been released.`,
+          type: 'both',
+          recipientFilter: 'employees',
+          recipientIds: [payroll.employee.userId],
+          companyId: payroll.companyId,
+          metadata: { type: 'PAYROLL_HOLD_RELEASED', payrollId: id },
+        });
+      } catch (err) {
+        console.error('[FinanceService] Hold release notification failed:', err?.message);
+      }
+    }
+    return payroll;
+  }
+
+  /**
+   * Every payslip with salary held back, with when it becomes payable.
+   * state: until_exit | waiting | due | no_date | released
+   */
+  async listSalaryHolds(companyId: string, opts: { state?: string; employeeId?: string } = {}) {
+    const qb = this.payrollRepository
+      .createQueryBuilder('payroll')
+      .leftJoinAndSelect('payroll.employee', 'employee')
+      .leftJoinAndSelect('employee.user', 'user')
+      .leftJoinAndSelect('employee.department', 'department')
+      .where(new Brackets((b) => {
+        b.where('payroll.companyId = :companyId', { companyId }).orWhere('employee.companyId = :companyId', { companyId });
+      }))
+      .andWhere(new Brackets((b) => {
+        b.where("payroll.status = 'hold'").orWhere('payroll.heldAmount > 0');
+      }))
+      .andWhere('(employee.isDeleted IS FALSE OR employee.isDeleted IS NULL)')
+      .orderBy('payroll.year', 'DESC')
+      .addOrderBy('payroll.month', 'DESC');
+    if (opts.employeeId) qb.andWhere('payroll.employeeId = :employeeId', { employeeId: opts.employeeId });
+    const payrolls = await qb.getMany();
+
+    const company = await this.companyRepository.findOne({ where: { id: companyId } });
+    const releaseDays = Number(company?.holdReleaseDays ?? 45);
+    const exits = await this.decidedExitsByEmployee([...new Set(payrolls.map((p) => p.employeeId))]);
+    const today = todayIst();
+
+    const rows = payrolls.map((p) => {
+      const exit = exits.get(p.employeeId);
+      const releaseDate = this.resolveReleaseDate(p, exit, releaseDays);
+      const state = this.holdState(p, releaseDate, today);
+      const daysLeft = releaseDate && !p.holdReleasedOn
+        ? Math.round((Date.parse(releaseDate) - Date.parse(today)) / 86400000)
+        : null;
+      const u = p.employee?.user;
+      return {
+        id: p.id,
+        employeeId: p.employeeId,
+        employeeName: [u?.firstName, u?.lastName].filter(Boolean).join(' ') || u?.email || 'Employee',
+        employeeCode: p.employee?.employeeCode || null,
+        employeeStatus: p.employee?.status || 'active',
+        department: (p.employee as any)?.department?.name || null,
+        month: p.month,
+        year: p.year,
+        status: p.status,
+        netSalary: p.netSalary,
+        heldAmount: Number(p.heldAmount) || (p.status === 'hold' ? p.netSalary : 0),
+        holdType: p.holdType || 'manual',
+        lastWorkingDay: exit?.lastWorkingDay || null,
+        releaseDate,
+        releasedOn: p.holdReleasedOn ? toDateString(p.holdReleasedOn as any) : null,
+        daysLeft,
+        state,
+      };
+    });
+
+    const open = rows.filter((r) => r.state !== 'released');
+    const sum = (list: typeof rows) => list.reduce((a, r) => a + (Number(r.heldAmount) || 0), 0);
+    const filtered =
+      !opts.state || opts.state === 'all' ? rows
+        : opts.state === 'open' ? open
+        : rows.filter((r) => r.state === opts.state);
+
+    return {
+      policy: {
+        exitHoldMonths: Number(company?.exitHoldMonths) || 0,
+        joiningHoldDays: Number(company?.joiningHoldDays) || 0,
+        holdReleaseDays: releaseDays,
+      },
+      summary: {
+        heldCount: open.length,
+        heldAmount: Math.round(sum(open)),
+        dueCount: open.filter((r) => r.state === 'due').length,
+        dueAmount: Math.round(sum(open.filter((r) => r.state === 'due'))),
+      },
+      rows: filtered,
+    };
+  }
+
   async updatePayroll(id: string, data: Partial<Payroll>): Promise<Payroll> {
     const payroll = await this.payrollRepository.findOne({ where: { id }, relations: ['employee', 'employee.user'] });
     if (!payroll) throw new NotFoundException('Payroll not found');
@@ -1425,10 +1794,29 @@ export class FinanceService {
       const basic = Number(data.basicSalary !== undefined ? data.basicSalary : payroll.basicSalary);
       const allowances = Number(data.allowances !== undefined ? data.allowances : (payroll.allowances || 0));
       const deductions = Number(data.deductions !== undefined ? data.deductions : (payroll.deductions || 0));
-      data.netSalary = basic + allowances - deductions;
+      // Overtime and claim refunds are part of the payslip too
+      const overtime = Number(data.overtime !== undefined ? data.overtime : (payroll.overtime || 0));
+      const reimbursement = Number(payroll.reimbursement || 0);
+      data.netSalary = Math.max(0, basic + allowances + overtime + reimbursement - deductions);
+    }
+
+    // Hold fields are managed here and by releaseHold(), never set directly
+    const { holdType, heldAmount, holdReleaseDate, holdReleasedOn, forceRelease, ...rest } = data as any;
+    data = rest;
+    const wasHold = payroll.status === 'hold';
+    const goesHold = data.status === 'hold';
+    if (goesHold && !wasHold) {
+      payroll.holdType = 'manual';
+      payroll.holdReleasedOn = null;
+      if (holdReleaseDate) payroll.holdReleaseDate = holdReleaseDate;
+    } else if (wasHold && data.status && !goesHold) {
+      // Leaving hold through a plain status change counts as a release
+      await this.assertReleasable(payroll, Boolean(forceRelease));
+      payroll.holdReleasedOn = todayIst();
     }
 
     Object.assign(payroll, data);
+    if (payroll.status === 'hold') payroll.heldAmount = Number(payroll.netSalary) || 0;
     const saved = await this.payrollRepository.save(payroll);
 
     // Notification Logic for Finance Team
@@ -1517,6 +1905,7 @@ export class FinanceService {
   async deletePayroll(id: string): Promise<{ message: string }> {
     const payroll = await this.payrollRepository.findOne({ where: { id } });
     if (!payroll) throw new NotFoundException('Payroll not found');
+    await this.payrollExtras.rollbackExtras(payroll.id);
     await this.payrollRepository.remove(payroll);
     return { message: 'Payroll deleted successfully' };
   }
@@ -1530,9 +1919,7 @@ export class FinanceService {
     if (!payroll) throw new NotFoundException('Payroll not found');
     if (!payroll.employee?.user?.email) throw new Error('Employee email not found');
 
-    if (payroll.employee && (payroll.employee.status || 'active').toLowerCase() !== 'active') {
-      throw new BadRequestException('Cannot send payroll email to an inactive employee. Please activate the employee first.');
-    }
+    await this.assertCanSendTo(payroll.employee);
 
     if (payroll.status === 'hold') {
       throw new BadRequestException('Cannot send salary slip email while payroll is ON HOLD. Please release the hold first.');

@@ -167,4 +167,26 @@ export class CreateCompanyDto {
   @IsOptional()
   @Type(() => Number)
   overtimeMultiplier?: number;
+
+  // ── Salary hold policy ─────────────────────────────────────────────
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(3)
+  @Type(() => Number)
+  exitHoldMonths?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(31)
+  @Type(() => Number)
+  joiningHoldDays?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(180)
+  @Type(() => Number)
+  holdReleaseDays?: number;
 }

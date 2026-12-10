@@ -19,7 +19,7 @@ import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 import type { Response } from 'express';
 import { Attendance } from '../attendance/attendance.entity';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
 // Case-insensitive so DB role casing (e.g. 'ADMIN', 'HR Manager') still matches.
 const MANAGEMENT_ROLES = ['admin', 'super admin', 'manager', 'hr manager'];
@@ -83,6 +83,7 @@ export class FinanceController {
     @Query('year') year?: number,
     @Query('page') page?: number,
     @Query('limit') limit?: number,
+    @Query('includeExited') includeExited?: string,
     @Request() req?: any
   ) {
     const user = req.user;
@@ -110,7 +111,11 @@ export class FinanceController {
       employeeId = req.user.employeeId || req.user.id;
     }
 
-    return this.financeService.findAllPayroll(employeeId, month, year, finalCompanyId, { page, limit });
+    return this.financeService.findAllPayroll(employeeId, month, year, finalCompanyId, {
+      page,
+      limit,
+      includeExited: includeExited === 'true',
+    });
   }
 
 
@@ -222,6 +227,34 @@ export class FinanceController {
     const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
     return this.financeService.getFinancialSummary(finalCompanyId, month, year, currency);
+  }
+
+  /** Salaries held back (final month after exit, joining security, manual). */
+  @Get('salary-holds')
+  @CheckAbilities({ action: Action.Update, subject: 'payroll' })
+  listSalaryHolds(
+    @Query('companyId') companyId: string,
+    @Query('state') state: string,
+    @Query('employeeId') employeeId: string,
+    @Request() req: any,
+  ) {
+    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(
+      (req.user?.email || '').toLowerCase(),
+    );
+    const finalCompanyId = (!isSuperAdmin && req.user?.company?.id) ? req.user.company.id : companyId || req.user?.company?.id;
+    if (!finalCompanyId) throw new BadRequestException('companyId is required');
+    return this.financeService.listSalaryHolds(finalCompanyId, { state, employeeId });
+  }
+
+  /** Pay out a held salary. Before the release date only with force: true. */
+  @Post('payroll/:id/release-hold')
+  @CheckAbilities({ action: Action.Update, subject: 'payroll' })
+  releaseHold(
+    @Param('id') id: string,
+    @Body() body: { status?: 'draft' | 'paid'; notes?: string; force?: boolean },
+    @Request() req: any,
+  ) {
+    return this.financeService.releaseHold(id, body, req.user);
   }
 
   @Get('payroll/:id')

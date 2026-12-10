@@ -7,6 +7,7 @@ import { TaskComment } from './entities/task-comment.entity';
 import { TaskActivity } from './entities/task-activity.entity';
 import { TaskTimeLog } from './entities/task-time-log.entity';
 import { Employee } from '../employees/employee.entity';
+import { TimeEntry } from '../time-tracking/time-entry.entity';
 import { ProjectsService } from './projects.service';
 import { ProjectsController } from './projects.controller';
 import { TasksService } from './tasks.service';
@@ -25,6 +26,7 @@ import { EmployeeModule } from '../employees/employee.module';
       TaskComment,
       TaskActivity,
       TaskTimeLog,
+      TimeEntry,
       Employee,
     ]),
     AccessControlModule,

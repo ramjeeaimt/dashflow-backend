@@ -153,6 +153,22 @@ export class Company {
   @Column({ type: 'float', default: 100.0 })
   overtimeMultiplier: number;
 
+  // ── Salary hold policy ─────────────────────────────────────────────
+  // Months of salary kept back when an employee leaves (0 = off). The
+  // month of the last working day, and the N-1 months before it, are put
+  // on hold when generated.
+  @Column({ type: 'int', default: 0 })
+  exitHoldMonths: number;
+
+  // Days of salary kept back from the joining month as security (0 = off).
+  // Paid back with the final settlement.
+  @Column({ type: 'int', default: 0 })
+  joiningHoldDays: number;
+
+  // Days after the last working day when held salary becomes payable.
+  @Column({ type: 'int', default: 45 })
+  holdReleaseDays: number;
+
   // ── Reward System ──────────────────────────────────────────────────
   @Column({ default: false })
   enableRewardSystem: boolean;

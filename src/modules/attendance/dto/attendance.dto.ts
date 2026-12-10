@@ -4,7 +4,9 @@ import {
   IsDateString,
   IsNumber,
   IsArray,
+  IsIn,
 } from 'class-validator';
+import { OUTING_REASONS } from '../attendance-outing.entity';
 
 export class CheckInDto {
   @IsString()
@@ -84,4 +86,37 @@ export class BulkCheckInDto {
   @IsString()
   @IsOptional()
   notes?: string;
+}
+
+export class StepOutDto {
+  @IsString()
+  attendanceId: string;
+
+  @IsIn(OUTING_REASONS as unknown as string[])
+  reason: string;
+
+  @IsString()
+  @IsOptional()
+  description?: string;
+
+  @IsNumber()
+  @IsOptional()
+  latitude?: number;
+
+  @IsNumber()
+  @IsOptional()
+  longitude?: number;
+}
+
+export class StepInDto {
+  @IsString()
+  attendanceId: string;
+
+  @IsNumber()
+  @IsOptional()
+  latitude?: number;
+
+  @IsNumber()
+  @IsOptional()
+  longitude?: number;
 }

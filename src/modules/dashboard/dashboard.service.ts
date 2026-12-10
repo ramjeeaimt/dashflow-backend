@@ -6,6 +6,10 @@ import { LeavesService } from '../leaves/leaves.service';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { FinanceService } from '../finance/finance.service';
 import { Between, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
+import { normalizeTaskStatus } from '../projects/tasks.service';
+
+/** Done on the web board ("done") or from the mobile app ("COMPLETED"). */
+const isTaskDone = (t: any) => normalizeTaskStatus(t?.status) === 'done';
 
 @Injectable()
 export class DashboardService {
@@ -45,10 +49,15 @@ export class DashboardService {
 
     let displayTasks = tasks;
     if (userId) {
-        displayTasks = tasks.filter((t: any) => t.assigneeId === userId || t.createdById === userId);
+        // assigneeId holds an employee id, createdById a user id.
+        const me = await this.employeeService.findByUserId(userId).catch(() => null);
+        const myEmployeeId = me?.id || null;
+        displayTasks = tasks.filter(
+          (t: any) => (myEmployeeId && t.assigneeId === myEmployeeId) || t.createdById === userId,
+        );
     }
 
-    const completedTasks = displayTasks.filter((t: any) => t.status?.toLowerCase() === 'completed').length;
+    const completedTasks = displayTasks.filter(isTaskDone).length;
     const totalTasks = displayTasks.length;
     const productivityScore = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 
@@ -101,16 +110,20 @@ export class DashboardService {
       };
     });
 
+    // Share of tasks that existed by the end of each day which were done by then.
+    const doneAt = (t: any) => (isTaskDone(t) ? new Date(t.completedAt || t.updatedAt) : null);
     const productivityData = last7Days.map((date) => {
-      const dateStr = date.toISOString().split('T')[0];
-      const completedOnDay = tasks.filter((t: any) => 
-        t.status === 'completed' && 
-        new Date(t.updatedAt).toISOString().split('T')[0] === dateStr
-      ).length;
-      
+      const endOfDay = new Date(date);
+      endOfDay.setHours(23, 59, 59, 999);
+      const existing = tasks.filter((t: any) => new Date(t.createdAt) <= endOfDay);
+      const done = existing.filter((t: any) => {
+        const at = doneAt(t);
+        return at && at <= endOfDay;
+      }).length;
+
       return {
         date: date.toLocaleDateString('en-US', { weekday: 'short' }),
-        value: 60 + (completedOnDay * 10) > 100 ? 100 : 60 + (completedOnDay * 10),
+        value: existing.length ? Math.round((done / existing.length) * 100) : 0,
       };
     });
 
@@ -159,7 +172,7 @@ export class DashboardService {
     const taskActivities = tasks.map(task => ({
       id: `task-${task.id}`,
       type: 'task',
-      message: `Task "${task.title}" was ${task.status?.toLowerCase() === 'completed' ? 'completed' : 'created'}`,
+      message: `Task "${task.title}" was ${isTaskDone(task) ? 'completed' : 'created'}`,
       createdAt: new Date(task.createdAt || new Date()),
     }));
 

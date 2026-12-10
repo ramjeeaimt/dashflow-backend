@@ -30,6 +30,10 @@ export class AuthController {
       console.warn(`[AuthFlow] Invalid credentials for: ${req.email} (Time: ${Date.now() - startTime}ms)`);
       throw new UnauthorizedException('Invalid email or password');
     }
+    if (user.isActive === false) {
+      console.warn(`[AuthFlow] Login blocked for deactivated account: ${req.email}`);
+      throw new UnauthorizedException('Your account has been deactivated. Please contact your HR team.');
+    }
 
     const response = await this.authService.login(user);
     console.log(`[AuthFlow] Login SUCCESS for: ${req.email} (Time: ${Date.now() - startTime}ms)`);

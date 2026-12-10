@@ -16,9 +16,20 @@ interface CachedUser {
 const DEFAULT_TTL_MS = 30_000;
 const MAX_CACHE_ENTRIES = 5_000;
 
+// Module-level so other modules can evict a user the moment their access
+// changes (e.g. deactivated on exit) instead of waiting out the TTL.
+const userCache = new Map<string, CachedUser>();
+
+/** Drop every cached session variant of a user (all active workspaces). */
+export function evictAuthUser(userId: string) {
+  for (const key of userCache.keys()) {
+    if (key.startsWith(`${userId}:`)) userCache.delete(key);
+  }
+}
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-  private readonly userCache = new Map<string, CachedUser>();
+  private readonly userCache = userCache;
   private readonly ttlMs: number;
 
   constructor(
@@ -49,7 +60,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     // Fetch full user with roles and permissions for CASL
     const user = await this.userService.findById(payload.sub);
-    if (!user) {
+    if (!user || user.isActive === false) {
       this.userCache.delete(cacheKey);
       return null;
     }

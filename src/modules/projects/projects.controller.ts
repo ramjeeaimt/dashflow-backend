@@ -11,6 +11,7 @@ import {
   Request,
 } from '@nestjs/common';
 import { ProjectsService } from './projects.service';
+import { TasksService } from './tasks.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { AbilitiesGuard } from '../access-control/abilities.guard';
 import { CheckAbilities } from '../access-control/abilities.decorator';
@@ -19,7 +20,10 @@ import { Action } from '../access-control/ability.factory';
 @Controller('projects')
 @UseGuards(JwtAuthGuard, AbilitiesGuard)
 export class ProjectsController {
-  constructor(private readonly projectsService: ProjectsService) { }
+  constructor(
+    private readonly projectsService: ProjectsService,
+    private readonly tasksService: TasksService,
+  ) { }
 
   // Clients
   @Post('clients')
@@ -56,32 +60,35 @@ export class ProjectsController {
     return this.projectsService.findAllProjects(finalCompanyId);
   }
 
-  // Tasks (MUST be before parameterized `:id` routes to avoid swallowing)
+  // Tasks (MUST be before parameterized `:id` routes to avoid swallowing).
+  // Kept for the mobile app; they run through TasksService so they get the same
+  // company scoping, visibility rules, status mapping and activity log as /tasks.
   @Post('tasks')
   @CheckAbilities({ action: Action.Create, subject: 'task' })
-  createTask(@Body() data: any) {
-    return this.projectsService.createTask(data);
+  async createTask(@Body() data: any, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.createTask(data || {}, actor);
   }
 
   @Get('tasks/company')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  findAllTasksByCompany(@Query('companyId') companyId: string, @Request() req: any) {
-    const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
-    return this.projectsService.findAllTasksByCompany(finalCompanyId);
+  async findAllTasksByCompany(@Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.findTasks(actor);
   }
 
   @Get('tasks')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  findAllTasks(@Query('projectId') projectId: string) {
-    return this.projectsService.findAllTasks(projectId);
+  async findAllTasks(@Query('projectId') projectId: string, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.findTasks(actor, { projectId });
   }
 
   @Put('tasks/:id')
   @CheckAbilities({ action: Action.Update, subject: 'task' })
-  updateTask(@Param('id') id: string, @Body() data: any) {
-    return this.projectsService.updateTask(id, data);
+  async updateTask(@Param('id') id: string, @Body() data: any, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.updateTask(id, data || {}, actor);
   }
 
   // Parameterized project routes (AFTER static routes)

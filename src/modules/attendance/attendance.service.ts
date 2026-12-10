@@ -5,12 +5,16 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between } from 'typeorm';
+import { Repository, Between, In, IsNull } from 'typeorm';
 import { Attendance } from './attendance.entity';
+import { AttendanceOuting, isOfficialOutingReason } from './attendance-outing.entity';
+import { Shift, ShiftRosterEntry } from '../hr/hr.entities';
 import {
   CheckInDto,
   CheckOutDto,
   CreateAttendanceDto,
+  StepOutDto,
+  StepInDto,
 } from './dto/attendance.dto';
 import { LeavesService } from '../leaves/leaves.service';
 import { EmployeeService } from '../employees/employee.service';
@@ -41,6 +45,45 @@ function daysBetween(start: string, end: string): number {
   return Math.round(ms / (1000 * 60 * 60 * 24)) + 1;
 }
 
+/** Minutes from `from` to `to` ('HH:mm[:ss]'), wrapping past midnight. */
+function minutesBetween(from: string, to: string): number {
+  const toMinutes = (t: string) => {
+    const [h, m, sec] = String(t).split(':').map(Number);
+    return h * 60 + (m || 0) + (sec || 0) / 60;
+  };
+  let diff = toMinutes(to) - toMinutes(from);
+  if (diff < 0) diff += 24 * 60;
+  return Math.round(diff);
+}
+
+/**
+ * The single work-hours rule: gross time between check-in and check-out,
+ * minus the automatic 1-hour lunch on days over 6 hours, minus time spent
+ * out for personal reasons. Overtime is anything over 8 hours.
+ */
+export function computeWorkHours(
+  checkInTime: string,
+  checkOutTime: string,
+  personalAwayMinutes = 0,
+): { workHours: number; overtime: number } {
+  let hours = minutesBetween(checkInTime, checkOutTime) / 60;
+  if (hours > 6) hours -= 1;
+  hours = Math.max(0, hours - (personalAwayMinutes || 0) / 60);
+  const workHours = Math.round(hours * 100) / 100;
+  const overtime = workHours > 8 ? Math.round((workHours - 8) * 100) / 100 : 0;
+  return { workHours, overtime };
+}
+
+const OUTING_REASON_LABELS: Record<string, string> = {
+  client_visit: 'Client visit',
+  field_work: 'Field work',
+  office_errand: 'Office errand',
+  personal: 'Personal work',
+  bank: 'Bank',
+  medical: 'Medical',
+  other: 'Other',
+};
+
 @Injectable()
 export class AttendanceService {
   // Office coordinates: 26.8604635, 81.0199275
@@ -57,12 +100,35 @@ export class AttendanceService {
   constructor(
     @InjectRepository(Attendance)
     private attendanceRepository: Repository<Attendance>,
+    @InjectRepository(AttendanceOuting)
+    private outingRepository: Repository<AttendanceOuting>,
     private leavesService: LeavesService,
     private employeeService: EmployeeService,
     private notificationsService: NotificationsService,
     private wfhRequestsService: WFHRequestsService,
     private mailService: MailService,
+    @InjectRepository(Shift)
+    private shiftRepository: Repository<Shift>,
+    @InjectRepository(ShiftRosterEntry)
+    private rosterRepository: Repository<ShiftRosterEntry>,
   ) { }
+
+  /**
+   * Start time from the shift roster for one day, if HR planned that day.
+   * Returns undefined when there is no roster entry (use the regular shift),
+   * null for a planned day off (no late / early rules apply).
+   */
+  private async rosterStart(employeeId: string, date: string): Promise<string | null | undefined> {
+    try {
+      const entry = await this.rosterRepository.findOne({ where: { employeeId, date } });
+      if (!entry) return undefined;
+      if (!entry.shiftId) return null;
+      const shift = await this.shiftRepository.findOne({ where: { id: entry.shiftId } });
+      return shift?.startTime ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   private calculateDistance(
     lat1: number,
@@ -198,7 +264,10 @@ export class AttendanceService {
         }
       }
 
-      const targetOpeningTime = employeeRecord.startTime || employeeRecord.checkInTime || (employeeRecord.company ? employeeRecord.company.openingTime : null);
+      const rostered = await this.rosterStart(employeeRecord.id, today);
+      const targetOpeningTime = rostered === null
+        ? null
+        : rostered || employeeRecord.startTime || employeeRecord.checkInTime || (employeeRecord.company ? employeeRecord.company.openingTime : null);
 
       if (targetOpeningTime) {
         console.log('[AttendanceService] Opening Time (Employee or Company):', targetOpeningTime);
@@ -271,11 +340,15 @@ export class AttendanceService {
 
       onApprovedWFH = await this.wfhRequestsService.isEmployeeOnWFH(resolvedEmployee.id, today);
 
+      const rosteredStart = await this.rosterStart(resolvedEmployee.id, today);
       targetTime =
-        resolvedEmployee.startTime ||
-        resolvedEmployee.checkInTime ||
-        resolvedEmployee.company?.openingTime ||
-        '10:00';
+        rosteredStart === null
+          ? ''
+          : rosteredStart ||
+            resolvedEmployee.startTime ||
+            resolvedEmployee.checkInTime ||
+            resolvedEmployee.company?.openingTime ||
+            '10:00';
 
       if (targetTime) {
         const [targetHour, targetMinute] = targetTime.split(':').map(Number);
@@ -476,24 +549,24 @@ export class AttendanceService {
     const ist = this.getISTTimeParts();
     const checkOutTime = ist.timeString;
 
-    // Calculate work hours
+    // Checking out while still out ends that outing at the check-out time.
+    if (attendance.isOut) {
+      await this.closeOpenOuting(attendance, checkOutTime, {
+        latitude: checkOutDto.latitude,
+        longitude: checkOutDto.longitude,
+        closedByCheckout: true,
+      });
+    }
+
+    // Calculate work hours (lunch and personal outings deducted)
     if (attendance.checkInTime) {
-      const checkIn = new Date(`2000-01-01 ${attendance.checkInTime}`);
-      const checkOut = new Date(`2000-01-01 ${checkOutTime}`);
-      let workHours = (checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60);
-
-      // Deduct 1 hour lunch break if worked over 6 hours
-      if (workHours > 6) {
-        workHours -= 1;
-      }
-
-      attendance.workHours = Math.round(workHours * 100) / 100;
-
-      // Overtime logic
-      if (attendance.workHours > 8) {
-        attendance.overtime =
-          Math.round((attendance.workHours - 8) * 100) / 100;
-      }
+      const { workHours, overtime } = computeWorkHours(
+        attendance.checkInTime,
+        checkOutTime,
+        attendance.personalAwayMinutes,
+      );
+      attendance.workHours = workHours;
+      attendance.overtime = overtime;
     }
 
     attendance.checkOutTime = checkOutTime;
@@ -597,15 +670,10 @@ export class AttendanceService {
     const attendance = this.attendanceRepository.create(createAttendanceDto);
 
     if (attendance.checkInTime && attendance.checkOutTime) {
-      const checkIn = new Date(`2000-01-01 ${attendance.checkInTime}`);
-      const checkOut = new Date(`2000-01-01 ${attendance.checkOutTime}`);
-      let workHours = (checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60);
-
-      if (workHours > 6) {
-        workHours -= 1;
-      }
-
-      attendance.workHours = Math.round(workHours * 100) / 100;
+      attendance.workHours = computeWorkHours(
+        attendance.checkInTime,
+        attendance.checkOutTime,
+      ).workHours;
     }
 
     return this.attendanceRepository.save(attendance);
@@ -673,14 +741,18 @@ export class AttendanceService {
 
     query.orderBy('attendance.date', 'DESC');
 
-    return query.getMany();
+    const records = await query.getMany();
+    await this.attachOutings(records);
+    return records;
   }
 
   async findOne(id: string): Promise<Attendance | null> {
-    return this.attendanceRepository.findOne({
+    const record = await this.attendanceRepository.findOne({
       where: { id },
       relations: ['employee', 'employee.user'],
     });
+    if (record) await this.attachOutings([record]);
+    return record;
   }
 
   /**
@@ -1147,6 +1219,7 @@ export class AttendanceService {
       }
     }
 
+    if (attendance) await this.attachOutings([attendance]);
     return attendance;
   }
 
@@ -1307,28 +1380,13 @@ export class AttendanceService {
 
     // Recalculate work hours if times exist
     if (attendance.checkInTime && attendance.checkOutTime) {
-      const checkIn = new Date(`2000-01-01 ${attendance.checkInTime}`);
-      const checkOut = new Date(`2000-01-01 ${attendance.checkOutTime}`);
-
-      // Handle case where checkout is after midnight (next day)
-      let diff = checkOut.getTime() - checkIn.getTime();
-      if (diff < 0) {
-        // Assume checkout is next day
-        diff += 24 * 60 * 60 * 1000;
-      }
-
-      let workHours = diff / (1000 * 60 * 60);
-      if (workHours > 6) {
-        workHours -= 1;
-      }
-      attendance.workHours = Math.round(workHours * 100) / 100;
-
-      // Overtime logic (standard 8-hour workday)
-      if (attendance.workHours > 8) {
-        attendance.overtime = Math.round((attendance.workHours - 8) * 100) / 100;
-      } else {
-        attendance.overtime = 0;
-      }
+      const { workHours, overtime } = computeWorkHours(
+        attendance.checkInTime,
+        attendance.checkOutTime,
+        attendance.personalAwayMinutes,
+      );
+      attendance.workHours = workHours;
+      attendance.overtime = overtime;
     }
 
     return this.attendanceRepository.save(attendance);
@@ -1358,6 +1416,7 @@ export class AttendanceService {
       throw new NotFoundException('No attendance record found for today to revoke.');
     }
 
+    await this.outingRepository.delete({ attendanceId: attendance.id });
     await this.attendanceRepository.remove(attendance);
 
     return { message: 'Attendance record revoked successfully. You can now check in again.' };
@@ -1427,6 +1486,7 @@ export class AttendanceService {
 
     if (data.deleteRecord) {
       if (attendance) {
+        await this.outingRepository.delete({ attendanceId: attendance.id });
         await this.attendanceRepository.remove(attendance);
       }
       return { success: true, message: 'Attendance record cleared' };
@@ -1479,20 +1539,170 @@ export class AttendanceService {
 
     // Calculate work hours if both times are present
     if (recordToSave.checkInTime && recordToSave.checkOutTime) {
-      const inDate = new Date(`2000-01-01 ${recordToSave.checkInTime}`);
-      const outDate = new Date(`2000-01-01 ${recordToSave.checkOutTime}`);
-      let diff = outDate.getTime() - inDate.getTime();
-      if (diff < 0) diff += 24 * 60 * 60 * 1000;
-      let workHours = diff / (1000 * 60 * 60);
-      if (workHours > 6) workHours -= 1;
-      recordToSave.workHours = Math.round(workHours * 100) / 100;
-      recordToSave.overtime = recordToSave.workHours > 8 ? Math.round((recordToSave.workHours - 8) * 100) / 100 : 0;
+      const { workHours, overtime } = computeWorkHours(
+        recordToSave.checkInTime,
+        recordToSave.checkOutTime,
+        recordToSave.personalAwayMinutes,
+      );
+      recordToSave.workHours = workHours;
+      recordToSave.overtime = overtime;
     } else {
       recordToSave.workHours = 0;
       recordToSave.overtime = 0;
     }
 
     return this.attendanceRepository.save(recordToSave);
+  }
+
+  // ── Mid-day outings ("Going Out" → "I'm Back") ───────────────────────────
+
+  async stepOut(dto: StepOutDto): Promise<Attendance> {
+    const attendance = await this.attendanceRepository.findOne({
+      where: { id: dto.attendanceId },
+    });
+    if (!attendance) throw new NotFoundException('Attendance record not found');
+    if (!attendance.checkInTime) throw new BadRequestException('You have not checked in yet.');
+    if (attendance.checkOutTime) throw new BadRequestException('You have already checked out for today.');
+    if (attendance.isOut) throw new BadRequestException('You are already marked as out. Tap "I\'m Back" first.');
+
+    const outTime = this.getISTTimeParts().timeString;
+    const isOfficial = isOfficialOutingReason(dto.reason);
+
+    await this.outingRepository.save(
+      this.outingRepository.create({
+        attendanceId: attendance.id,
+        employeeId: attendance.employeeId,
+        reason: dto.reason,
+        isOfficial,
+        description: dto.description?.trim() || null,
+        outTime,
+        outLatitude: dto.latitude ?? null,
+        outLongitude: dto.longitude ?? null,
+      }),
+    );
+
+    attendance.isOut = true;
+    const saved = await this.attendanceRepository.save(attendance);
+    await this.attachOutings([saved]);
+
+    this.notifyAdminsOfOuting(attendance.employeeId, 'out', {
+      reason: dto.reason,
+      description: dto.description,
+      time: outTime,
+    });
+
+    return saved;
+  }
+
+  async stepIn(dto: StepInDto): Promise<Attendance> {
+    const attendance = await this.attendanceRepository.findOne({
+      where: { id: dto.attendanceId },
+    });
+    if (!attendance) throw new NotFoundException('Attendance record not found');
+    if (!attendance.isOut) throw new BadRequestException('You are not marked as out.');
+
+    const inTime = this.getISTTimeParts().timeString;
+    const outing = await this.closeOpenOuting(attendance, inTime, {
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      closedByCheckout: false,
+    });
+
+    const saved = await this.attendanceRepository.save(attendance);
+    await this.attachOutings([saved]);
+
+    if (outing) {
+      this.notifyAdminsOfOuting(attendance.employeeId, 'in', {
+        reason: outing.reason,
+        time: inTime,
+        durationMinutes: outing.durationMinutes ?? 0,
+      });
+    }
+
+    return saved;
+  }
+
+  async getOutings(attendanceId: string): Promise<AttendanceOuting[]> {
+    return this.outingRepository.find({
+      where: { attendanceId },
+      order: { outTime: 'ASC' },
+    });
+  }
+
+  /**
+   * Ends the open outing at `time` and adds its length to the day's
+   * personal/official totals. Mutates `attendance`; the caller saves it.
+   */
+  private async closeOpenOuting(
+    attendance: Attendance,
+    time: string,
+    opts: { latitude?: number; longitude?: number; closedByCheckout: boolean },
+  ): Promise<AttendanceOuting | null> {
+    const open = await this.outingRepository.findOne({
+      where: { attendanceId: attendance.id, inTime: IsNull() },
+      order: { createdAt: 'DESC' },
+    });
+    attendance.isOut = false;
+    if (!open) return null;
+
+    open.inTime = time;
+    open.durationMinutes = minutesBetween(open.outTime, time);
+    open.inLatitude = opts.latitude ?? null;
+    open.inLongitude = opts.longitude ?? null;
+    open.closedByCheckout = opts.closedByCheckout;
+    await this.outingRepository.save(open);
+
+    if (open.isOfficial) {
+      attendance.officialAwayMinutes = (attendance.officialAwayMinutes || 0) + open.durationMinutes;
+    } else {
+      attendance.personalAwayMinutes = (attendance.personalAwayMinutes || 0) + open.durationMinutes;
+    }
+    return open;
+  }
+
+  /** Puts each record's outings on `record.outings` with one query. */
+  private async attachOutings(records: Attendance[]): Promise<void> {
+    if (!records.length) return;
+    const outings = await this.outingRepository.find({
+      where: { attendanceId: In(records.map((r) => r.id)) },
+      order: { outTime: 'ASC' },
+    });
+    const byAttendance = new Map<string, AttendanceOuting[]>();
+    for (const o of outings) {
+      const list = byAttendance.get(o.attendanceId) || [];
+      list.push(o);
+      byAttendance.set(o.attendanceId, list);
+    }
+    for (const r of records) r.outings = byAttendance.get(r.id) || [];
+  }
+
+  /** Push notification to the company's admins. Fire-and-forget. */
+  private notifyAdminsOfOuting(
+    employeeId: string,
+    direction: 'out' | 'in',
+    info: { reason: string; description?: string; time: string; durationMinutes?: number },
+  ): void {
+    this.employeeService
+      .findOne(employeeId)
+      .then((employee) => {
+        if (!employee?.company?.id) return;
+        const name = `${employee.user?.firstName || ''} ${employee.user?.lastName || ''}`.trim() || 'An employee';
+        const label = OUTING_REASON_LABELS[info.reason] || info.reason;
+        const time = this.formatTo12Hour(info.time);
+        const message =
+          direction === 'out'
+            ? `${name} stepped out at ${time} (${label}${info.description ? `: ${info.description}` : ''}).`
+            : `${name} is back at ${time} after ${info.durationMinutes} min (${label}).`;
+        return this.notificationsService.send({
+          title: direction === 'out' ? 'Employee Stepped Out' : 'Employee Is Back',
+          message,
+          type: 'push',
+          recipientFilter: 'admin',
+          companyId: employee.company.id,
+          metadata: { type: 'attendance', severity: 'info' },
+        });
+      })
+      .catch((err) => console.error('[AttendanceService] Outing notification failed:', err));
   }
 
   private formatTo12Hour(time24: string): string {

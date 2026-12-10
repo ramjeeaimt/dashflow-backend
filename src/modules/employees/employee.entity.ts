@@ -74,6 +74,24 @@ export class Employee {
   @Column({ nullable: true })
   manager: string;
 
+  // Reporting line: the employee this person reports to (approves their requests).
+  @Column({ type: 'uuid', nullable: true })
+  reportingManagerId: string | null;
+
+  // Regular shift (see hr/shifts). startTime/endTime below mirror it for check-in rules.
+  @Column({ type: 'uuid', nullable: true })
+  shiftId: string | null;
+
+  @Column({ type: 'date', nullable: true })
+  probationEndDate: string | null;
+
+  @Column({ type: 'date', nullable: true })
+  confirmationDate: string | null;
+
+  // probation | confirmed | extended
+  @Column({ type: 'varchar', nullable: true })
+  confirmationStatus: string | null;
+
   @Column({ nullable: true })
   branch: string;
 

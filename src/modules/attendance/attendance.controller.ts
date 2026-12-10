@@ -15,6 +15,8 @@ import {
   CheckOutDto,
   CreateAttendanceDto,
   BulkCheckInDto,
+  StepOutDto,
+  StepInDto,
 } from './dto/attendance.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Action } from '../access-control/ability.factory';
@@ -45,6 +47,26 @@ export class AttendanceController {
   @CheckAbilities({ action: Action.Update, subject: 'attendance' })
   async checkOut(@Body() checkOutDto: CheckOutDto) {
     return this.attendanceService.checkOut(checkOutDto);
+  }
+
+  // Employee steps out mid-day ("Going Out"): reason + optional GPS.
+  @Post('step-out')
+  @CheckAbilities({ action: Action.Update, subject: 'attendance' })
+  async stepOut(@Body() dto: StepOutDto) {
+    return this.attendanceService.stepOut(dto);
+  }
+
+  // Employee returns ("I'm Back"): closes the open outing.
+  @Post('step-in')
+  @CheckAbilities({ action: Action.Update, subject: 'attendance' })
+  async stepIn(@Body() dto: StepInDto) {
+    return this.attendanceService.stepIn(dto);
+  }
+
+  @Get(':id/outings')
+  @CheckAbilities({ action: Action.Read, subject: 'attendance' })
+  async getOutings(@Param('id') id: string) {
+    return this.attendanceService.getOutings(id);
   }
 
   @Post()

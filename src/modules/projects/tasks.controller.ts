@@ -73,7 +73,7 @@ export class TasksController {
     @Request() req: any,
   ) {
     const actor = await this.tasksService.resolveActor(req.user);
-    return this.tasksService.moveTask(id, body.status, body.order ?? 0, actor);
+    return this.tasksService.moveTask(id, body?.status, body?.order ?? 0, actor);
   }
 
   @Delete(':id')
@@ -85,8 +85,9 @@ export class TasksController {
 
   @Get(':id/comments')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async comments(@Param('id') id: string) {
-    return this.tasksService.getComments(id);
+  async comments(@Param('id') id: string, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.getComments(id, actor);
   }
 
   @Post(':id/comments')
@@ -101,14 +102,16 @@ export class TasksController {
 
   @Get(':id/activity')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async activity(@Param('id') id: string) {
-    return this.tasksService.getActivity(id);
+  async activity(@Param('id') id: string, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.getActivity(id, actor);
   }
 
   @Get(':id/time-logs')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async timeLogs(@Param('id') id: string) {
-    return this.tasksService.getTimeLogs(id);
+  async timeLogs(@Param('id') id: string, @Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.getTimeLogs(id, actor);
   }
 
   @Post(':id/time-logs')

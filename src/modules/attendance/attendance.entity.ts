@@ -10,6 +10,7 @@ import {
 } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
 import { Payroll } from '../finance/entities/payroll.entity';
+import { AttendanceOuting } from './attendance-outing.entity';
 
 @Entity('attendance')
 export class Attendance {
@@ -57,6 +58,21 @@ export class Attendance {
 
   @Column({ nullable: true })
   location: string;
+
+  /** Minutes spent out for personal reasons: cut from workHours. */
+  @Column({ type: 'int', default: 0 })
+  personalAwayMinutes: number;
+
+  /** Minutes spent out on official work: still counted as work. */
+  @Column({ type: 'int', default: 0 })
+  officialAwayMinutes: number;
+
+  /** True while the employee has stepped out and not yet come back. */
+  @Column({ default: false })
+  isOut: boolean;
+
+  /** Mid-day outings, attached by the service when it returns a record. Not a column. */
+  outings?: AttendanceOuting[];
 
   @Column({ default: false })
   lateDeductionWaived: boolean;

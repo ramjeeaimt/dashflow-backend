@@ -42,6 +42,11 @@ export class Job {
   @Column({ default: true })
   isActive: boolean;
 
+  // Set for jobs created inside Dashflow (HR hiring pipeline). Jobs from the
+  // public careers site have no company.
+  @Column({ type: 'uuid', nullable: true })
+  companyId: string | null;
+
   @CreateDateColumn()
   createdAt: Date;
 

@@ -21,6 +21,7 @@ import { Role } from './modules/access-control/role.entity';
 import { Permission } from './modules/access-control/permission.entity';
 import { Employee } from './modules/employees/employee.entity';
 import { Attendance } from './modules/attendance/attendance.entity';
+import { AttendanceOuting } from './modules/attendance/attendance-outing.entity';
 import { LeavesModule } from './modules/leaves/leaves.module';
 import { Leave } from './modules/leaves/leave.entity';
 import { DesignationModule } from './modules/designations/designation.module';
@@ -57,11 +58,18 @@ import { Invoice } from './modules/invoices/invoice.entity';
 import { CompaniesModule } from './modules/companyGstDocs/copmanies.Gst.modules';
 import { CompanyGst } from './modules/companyGstDocs/company.Gst.entity';
 import { JobsModule } from './modules/jobs/jobs.module';
+import { HrModule } from './modules/hr/hr.module';
+import { HR_ENTITIES } from './modules/hr/hr.entities';
+import { OvertimeRequest } from './modules/overtime/overtime-request.entity';
 import { Job } from './modules/jobs/entities/job.entity';
 import { Application } from './modules/jobs/entities/application.entity';
 import { JobMessage } from './modules/jobs/entities/message.entity';
 import { EmailTemplate } from './modules/email-templates/email-template.entity';
 import { EmailTemplatesModule } from './modules/email-templates/email-templates.module';
+import { EmployeeExit } from './modules/offboarding/employee-exit.entity';
+import { OffboardingModule } from './modules/offboarding/offboarding.module';
+import { CompanyDocument, DocumentAcknowledgement, DocumentDelivery } from './modules/documents/document.entities';
+import { DocumentsModule } from './modules/documents/documents.module';
 
 @Module({
   imports: [
@@ -107,6 +115,7 @@ import { EmailTemplatesModule } from './modules/email-templates/email-templates.
           Permission,
           Employee,
           Attendance,
+          AttendanceOuting,
           Leave,
           Designation,
           Client,
@@ -129,6 +138,12 @@ import { EmailTemplatesModule } from './modules/email-templates/email-templates.
           JobMessage,
           WFHRequest,
           EmailTemplate,
+          EmployeeExit,
+          CompanyDocument,
+          DocumentDelivery,
+          DocumentAcknowledgement,
+          OvertimeRequest,
+          ...HR_ENTITIES,
         ];
         if (dbUrl) {
           return {
@@ -170,6 +185,7 @@ import { EmailTemplatesModule } from './modules/email-templates/email-templates.
       inject: [ConfigService],
     }),
     AuthModule,
+    HrModule,
     CompanyModule,
     UserModule,
     DepartmentModule,
@@ -193,6 +209,8 @@ import { EmailTemplatesModule } from './modules/email-templates/email-templates.
     JobsModule,
     WFHRequestsModule,
     EmailTemplatesModule,
+    OffboardingModule,
+    DocumentsModule,
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     ScheduledRemindersModule,

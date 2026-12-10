@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
@@ -9,6 +10,7 @@ import { Task } from './entities/task.entity';
 import { TaskComment } from './entities/task-comment.entity';
 import { TaskActivity } from './entities/task-activity.entity';
 import { TaskTimeLog } from './entities/task-time-log.entity';
+import { TimeEntry } from '../time-tracking/time-entry.entity';
 import { Project } from './entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { EmployeeService } from '../employees/employee.service';
@@ -23,7 +25,55 @@ const PRIVILEGED_ROLES = new Set([
   'hr',
 ]);
 
-const STATUSES = ['todo', 'in-progress', 'review', 'done'];
+/**
+ * The mobile app and older clients write their own status words (PENDING,
+ * COMPLETED, in_progress…). Fold them onto the board's four columns so a task
+ * never drops out of the board because of how it was saved.
+ */
+const STATUS_ALIASES: Record<string, string> = {
+  todo: 'todo',
+  'to-do': 'todo',
+  to_do: 'todo',
+  pending: 'todo',
+  open: 'todo',
+  new: 'todo',
+  'in-progress': 'in-progress',
+  in_progress: 'in-progress',
+  inprogress: 'in-progress',
+  'in progress': 'in-progress',
+  started: 'in-progress',
+  ongoing: 'in-progress',
+  review: 'review',
+  'in-review': 'review',
+  in_review: 'review',
+  testing: 'review',
+  done: 'done',
+  completed: 'done',
+  complete: 'done',
+  closed: 'done',
+  resolved: 'done',
+};
+
+export function normalizeTaskStatus(value: any): string | null {
+  if (value == null || value === '') return null;
+  return STATUS_ALIASES[String(value).trim().toLowerCase()] ?? null;
+}
+
+const PRIORITIES = ['low', 'medium', 'high', 'urgent'];
+
+/** Fields only the task's creator (or a privileged user) may change. */
+const OWNER_ONLY_FIELDS = [
+  'title',
+  'description',
+  'priority',
+  'deadline',
+  'dueDate',
+  'startDate',
+  'estimatedHours',
+  'tags',
+  'assigneeId',
+  'projectId',
+];
 
 /** Fields a value-change on which is worth an activity-log entry, with labels. */
 const TRACKED_FIELDS: Record<string, string> = {
@@ -64,6 +114,8 @@ export class TasksService {
     private readonly activityRepository: Repository<TaskActivity>,
     @InjectRepository(TaskTimeLog)
     private readonly timeLogRepository: Repository<TaskTimeLog>,
+    @InjectRepository(TimeEntry)
+    private readonly timeEntryRepository: Repository<TimeEntry>,
     @InjectRepository(Project)
     private readonly projectRepository: Repository<Project>,
     @InjectRepository(Employee)
@@ -136,20 +188,13 @@ export class TasksService {
     }
 
     const tasks = await query.getMany();
-    return this.decorateMany(tasks);
+    return this.decorateMany(tasks, actor);
   }
 
   async getTaskDetail(id: string, actor: TaskActor): Promise<any> {
-    const task = await this.taskRepository.findOne({
-      where: { id },
-      relations: ['assignee', 'assignee.user', 'project'],
-    });
-    if (!task || task.companyId !== actor.companyId) {
-      throw new NotFoundException('Task not found');
-    }
-    await this.assertCanView(task, actor);
+    const task = await this.loadVisible(id, actor, ['assignee', 'assignee.user', 'project']);
 
-    const [subtasks, comments, activity, timeLogs] = await Promise.all([
+    const [subtasks, comments, activity, timeLogs, timerEntries, parent] = await Promise.all([
       this.taskRepository.find({
         where: { parentTaskId: id },
         relations: ['assignee', 'assignee.user'],
@@ -158,42 +203,80 @@ export class TasksService {
       this.commentRepository.find({ where: { taskId: id }, order: { createdAt: 'ASC' } }),
       this.activityRepository.find({ where: { taskId: id }, order: { createdAt: 'DESC' } }),
       this.timeLogRepository.find({ where: { taskId: id }, order: { createdAt: 'DESC' } }),
+      // Time tracked with the timer on the Time Tracking page counts too.
+      this.timeEntryRepository.find({
+        where: { taskId: id },
+        relations: ['employee', 'employee.user'],
+        order: { startTime: 'DESC' },
+      }),
+      task.parentTaskId
+        ? this.taskRepository.findOne({ where: { id: task.parentTaskId } })
+        : Promise.resolve(null),
     ]);
 
+    const logs = [
+      ...timeLogs.map((t) => ({ ...t, hours: Number(t.hours), source: 'manual' })),
+      ...timerEntries
+        .filter((e) => e.durationMinutes != null && e.durationMinutes > 0)
+        .map((e) => ({
+          id: `timer-${e.id}`,
+          taskId: id,
+          userName: e.employee?.user
+            ? `${e.employee.user.firstName || ''} ${e.employee.user.lastName || ''}`.trim()
+            : 'Timer',
+          hours: Math.round((e.durationMinutes / 60) * 100) / 100,
+          note: e.description && e.description !== task.title ? e.description : 'Timer',
+          workDate: e.startTime ? new Date(e.startTime).toLocaleDateString('en-CA') : null,
+          createdAt: e.startTime,
+          source: 'timer',
+        })),
+    ].sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
     return {
-      ...this.decorate(task, {
+      ...this.decorate(task, actor, {
         subtaskCount: subtasks.length,
         subtaskDone: subtasks.filter((s) => s.status === 'done').length,
         commentCount: comments.length,
-        timeLogged: this.sumHours(timeLogs),
+        timeLogged: Math.round(logs.reduce((sum, l: any) => sum + Number(l.hours || 0), 0) * 100) / 100,
+        parentTitle: parent?.title || null,
       }),
-      subtasks: this.decorateMany(subtasks),
+      subtasks: this.decorateMany(subtasks, actor),
       comments,
       activity,
-      timeLogs: timeLogs.map((t) => ({ ...t, hours: Number(t.hours) })),
+      timeLogs: logs,
     };
   }
 
-  async getComments(id: string): Promise<TaskComment[]> {
+  async getComments(id: string, actor: TaskActor): Promise<TaskComment[]> {
+    await this.loadVisible(id, actor);
     return this.commentRepository.find({ where: { taskId: id }, order: { createdAt: 'ASC' } });
   }
 
-  async getActivity(id: string): Promise<TaskActivity[]> {
+  async getActivity(id: string, actor: TaskActor): Promise<TaskActivity[]> {
+    await this.loadVisible(id, actor);
     return this.activityRepository.find({ where: { taskId: id }, order: { createdAt: 'DESC' } });
   }
 
-  async getTimeLogs(id: string): Promise<any[]> {
-    const logs = await this.timeLogRepository.find({
-      where: { taskId: id },
-      order: { createdAt: 'DESC' },
-    });
-    return logs.map((t) => ({ ...t, hours: Number(t.hours) }));
+  async getTimeLogs(id: string, actor: TaskActor): Promise<any[]> {
+    return (await this.getTaskDetail(id, actor)).timeLogs;
   }
 
   // ---- writes -------------------------------------------------------------
 
   async createTask(data: any, actor: TaskActor): Promise<any> {
-    const status = STATUSES.includes(data.status) ? data.status : 'todo';
+    const title = String(data?.title || '').trim();
+    if (!title) throw new BadRequestException('Task title is required.');
+    const status = normalizeTaskStatus(data.status) || 'todo';
+    const refs = await this.checkRefs(
+      {
+        projectId: data.projectId || null,
+        assigneeId: data.assigneeId || null,
+        parentTaskId: data.parentTaskId || null,
+      },
+      actor,
+    );
+    // A subtask may only hang off a task the actor can see.
+    if (refs.parent) await this.assertCanView(refs.parent, actor);
 
     // New tasks land at the top of their column.
     const minOrder = await this.taskRepository
@@ -206,16 +289,17 @@ export class TasksService {
       .getRawOne();
 
     const task = this.taskRepository.create(<Task><any>{
-      title: data.title,
+      title,
       description: data.description || null,
       status,
-      priority: data.priority || 'medium',
+      priority: this.priority(data.priority) || 'medium',
       progress: this.clampProgress(data.progress, status),
       deadline: this.parseDate(data.deadline ?? data.dueDate),
       startDate: this.parseDate(data.startDate),
       estimatedHours: data.estimatedHours != null ? Number(data.estimatedHours) : null,
       tags: this.parseTags(data.tags),
-      projectId: data.projectId || null,
+      // A subtask without its own project inherits the parent's.
+      projectId: data.projectId || refs.parent?.projectId || null,
       assigneeId: data.assigneeId || null,
       parentTaskId: data.parentTaskId || null,
       companyId: actor.companyId,
@@ -245,19 +329,42 @@ export class TasksService {
   }
 
   async updateTask(id: string, data: any, actor: TaskActor): Promise<any> {
-    const task = await this.taskRepository.findOne({ where: { id } });
-    if (!task || task.companyId !== actor.companyId) {
-      throw new NotFoundException('Task not found');
+    const task = await this.loadVisible(id, actor);
+    data = data || {};
+
+    // People who can see a task (assignee, project members) may move it along;
+    // reshaping it — title, dates, who owns it — is for its creator or a manager.
+    if (!this.canEdit(task, actor)) {
+      const blocked = OWNER_ONLY_FIELDS.filter(
+        (f) => data[f] !== undefined && !this.sameValue(f, (task as any)[f === 'dueDate' ? 'deadline' : f], data[f]),
+      );
+      if (blocked.length) {
+        throw new ForbiddenException(
+          'Only the person who created this task or a manager can change its details. You can update its status and progress.',
+        );
+      }
     }
-    await this.assertCanView(task, actor);
 
     // Normalise incoming values against the entity's own types.
     const incoming: Record<string, any> = {};
-    if (data.title !== undefined) incoming.title = data.title;
-    if (data.description !== undefined) incoming.description = data.description;
-    if (data.status !== undefined && STATUSES.includes(data.status)) incoming.status = data.status;
-    if (data.priority !== undefined) incoming.priority = data.priority;
-    if (data.progress !== undefined) incoming.progress = this.clampProgress(data.progress, data.status ?? task.status);
+    if (data.title !== undefined) {
+      const title = String(data.title || '').trim();
+      if (!title) throw new BadRequestException('Task title is required.');
+      incoming.title = title;
+    }
+    if (data.description !== undefined) incoming.description = data.description || null;
+    if (data.status !== undefined) {
+      const status = normalizeTaskStatus(data.status);
+      if (!status) throw new BadRequestException(`Unknown status "${data.status}".`);
+      incoming.status = status;
+    }
+    if (data.priority !== undefined) {
+      const priority = this.priority(data.priority);
+      if (!priority) throw new BadRequestException(`Unknown priority "${data.priority}".`);
+      incoming.priority = priority;
+    }
+    if (data.progress !== undefined)
+      incoming.progress = this.clampProgress(data.progress, incoming.status ?? task.status);
     if (data.deadline !== undefined || data.dueDate !== undefined)
       incoming.deadline = this.parseDate(data.deadline ?? data.dueDate);
     if (data.startDate !== undefined) incoming.startDate = this.parseDate(data.startDate);
@@ -266,14 +373,16 @@ export class TasksService {
     if (data.tags !== undefined) incoming.tags = this.parseTags(data.tags);
     if (data.assigneeId !== undefined) incoming.assigneeId = data.assigneeId || null;
     if (data.projectId !== undefined) incoming.projectId = data.projectId || null;
-    if (data.order !== undefined) incoming.order = Number(data.order);
+    if (data.order !== undefined && Number.isFinite(Number(data.order))) incoming.order = Math.round(Number(data.order));
+    await this.checkRefs({ projectId: incoming.projectId, assigneeId: incoming.assigneeId }, actor);
 
     // Moving into / out of "done" keeps completedAt and progress coherent.
-    if (incoming.status && incoming.status !== task.status) {
+    const currentStatus = normalizeTaskStatus(task.status) || 'todo';
+    if (incoming.status && incoming.status !== currentStatus) {
       if (incoming.status === 'done') {
         incoming.completedAt = new Date();
         if (incoming.progress === undefined) incoming.progress = 100;
-      } else if (task.status === 'done') {
+      } else if (currentStatus === 'done') {
         incoming.completedAt = null;
       }
     }
@@ -326,27 +435,40 @@ export class TasksService {
     if (!task || task.companyId !== actor.companyId) {
       throw new NotFoundException('Task not found');
     }
-    if (!actor.privileged && task.createdById !== actor.userId) {
+    if (!this.canEdit(task, actor)) {
       throw new ForbiddenException('You can only delete tasks you created.');
     }
 
-    // Cascade to children and the task's own sidecar rows.
-    const subtasks = await this.taskRepository.find({ where: { parentTaskId: id } });
-    const ids = [id, ...subtasks.map((s) => s.id)];
-    await this.commentRepository.delete({ taskId: In(ids) });
-    await this.activityRepository.delete({ taskId: In(ids) });
-    await this.timeLogRepository.delete({ taskId: In(ids) });
-    await this.taskRepository.delete({ id: In(ids) });
+    // Collect the whole subtree (subtasks of subtasks too).
+    const ids = [id];
+    let frontier = [id];
+    while (frontier.length) {
+      const children = await this.taskRepository.find({
+        where: { parentTaskId: In(frontier) },
+        select: ['id'],
+      });
+      frontier = children.map((c) => c.id).filter((c) => !ids.includes(c));
+      ids.push(...frontier);
+    }
+
+    await this.taskRepository.manager.transaction(async (em) => {
+      // Timer entries keep their hours; they just stop pointing at the task.
+      await em.update(TimeEntry, { taskId: In(ids) }, { taskId: null as any });
+      await em.delete(TaskComment, { taskId: In(ids) });
+      await em.delete(TaskActivity, { taskId: In(ids) });
+      await em.delete(TaskTimeLog, { taskId: In(ids) });
+      await em.delete(Task, { id: In(ids) });
+    });
+
+    if (task.parentTaskId) {
+      await this.log(task.parentTaskId, 'updated', actor, `removed subtask "${task.title}"`);
+    }
 
     return { success: true };
   }
 
   async addComment(id: string, content: string, actor: TaskActor): Promise<TaskComment> {
-    const task = await this.taskRepository.findOne({ where: { id } });
-    if (!task || task.companyId !== actor.companyId) {
-      throw new NotFoundException('Task not found');
-    }
-    await this.assertCanView(task, actor);
+    const task = await this.loadVisible(id, actor);
 
     const comment = await this.commentRepository.save(
       this.commentRepository.create(<TaskComment><any>{
@@ -370,15 +492,11 @@ export class TasksService {
   }
 
   async logTime(id: string, data: any, actor: TaskActor): Promise<any> {
-    const task = await this.taskRepository.findOne({ where: { id } });
-    if (!task || task.companyId !== actor.companyId) {
-      throw new NotFoundException('Task not found');
-    }
-    await this.assertCanView(task, actor);
+    await this.loadVisible(id, actor);
 
-    const hours = Number(data.hours);
-    if (!hours || hours <= 0) {
-      throw new ForbiddenException('Logged hours must be a positive number.');
+    const hours = Number(data?.hours);
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 24) {
+      throw new BadRequestException('Logged hours must be more than 0 and at most 24.');
     }
 
     const log = await this.timeLogRepository.save(
@@ -388,7 +506,9 @@ export class TasksService {
         userName: actor.name,
         hours,
         note: data.note || null,
-        workDate: data.workDate || new Date().toLocaleDateString('en-CA'),
+        workDate: /^\d{4}-\d{2}-\d{2}$/.test(String(data.workDate || ''))
+          ? data.workDate
+          : new Date().toLocaleDateString('en-CA'),
       }),
     );
 
@@ -417,6 +537,51 @@ export class TasksService {
       .map((p) => p.id);
   }
 
+  /** Loads a task in the actor's company that they are allowed to see, or throws. */
+  private async loadVisible(id: string, actor: TaskActor, relations: string[] = []): Promise<Task> {
+    const task = await this.taskRepository.findOne({ where: { id }, relations });
+    if (!task || task.companyId !== actor.companyId) {
+      throw new NotFoundException('Task not found');
+    }
+    await this.assertCanView(task, actor);
+    return task;
+  }
+
+  /** Creator or a privileged role: may edit every field and delete. */
+  private canEdit(task: Task, actor: TaskActor): boolean {
+    return actor.privileged || (!!task.createdById && task.createdById === actor.userId);
+  }
+
+  /**
+   * Project, assignee and parent must belong to the actor's own company, so a
+   * task can never be filed into, or handed to, someone in another company.
+   */
+  private async checkRefs(
+    refs: { projectId?: string | null; assigneeId?: string | null; parentTaskId?: string | null },
+    actor: TaskActor,
+  ): Promise<{ parent: Task | null }> {
+    if (refs.projectId) {
+      const project = await this.projectRepository.findOne({ where: { id: refs.projectId } });
+      if (!project || project.companyId !== actor.companyId) {
+        throw new BadRequestException('That project was not found.');
+      }
+    }
+    if (refs.assigneeId) {
+      const emp = await this.employeeRepository.findOne({ where: { id: refs.assigneeId } });
+      if (!emp || emp.companyId !== actor.companyId) {
+        throw new BadRequestException('That assignee was not found.');
+      }
+    }
+    let parent: Task | null = null;
+    if (refs.parentTaskId) {
+      parent = await this.taskRepository.findOne({ where: { id: refs.parentTaskId } });
+      if (!parent || parent.companyId !== actor.companyId) {
+        throw new BadRequestException('The parent task was not found.');
+      }
+    }
+    return { parent };
+  }
+
   private async assertCanView(task: Task, actor: TaskActor): Promise<void> {
     if (actor.privileged) return;
     if (task.assigneeId && task.assigneeId === actor.employeeId) return;
@@ -430,13 +595,14 @@ export class TasksService {
 
   // ---- decoration / rollups ----------------------------------------------
 
-  private decorateMany(tasks: Task[]): any[] {
-    return tasks.map((t) => this.decorate(t));
+  private decorateMany(tasks: Task[], actor?: TaskActor): any[] {
+    return tasks.map((t) => this.decorate(t, actor));
   }
 
-  private decorate(task: Task, extra: Record<string, any> = {}): any {
+  private decorate(task: Task, actor?: TaskActor, extra: Record<string, any> = {}): any {
+    const status = normalizeTaskStatus(task.status) || 'todo';
     const deadline = task.deadline ? new Date(task.deadline) : null;
-    const isDone = task.status === 'done';
+    const isDone = status === 'done';
     let daysRemaining: number | null = null;
     if (deadline && !Number.isNaN(deadline.getTime())) {
       const today = new Date();
@@ -447,8 +613,13 @@ export class TasksService {
     }
     const isOverdue = !isDone && daysRemaining !== null && daysRemaining < 0;
 
+    const editable = actor ? this.canEdit(task, actor) : false;
     return {
       ...task,
+      status,
+      isMine: !!actor?.employeeId && task.assigneeId === actor.employeeId,
+      canEdit: editable,
+      canDelete: editable,
       estimatedHours: task.estimatedHours != null ? Number(task.estimatedHours) : null,
       progress: task.progress ?? 0,
       assigneeName: task.assignee?.user
@@ -460,10 +631,6 @@ export class TasksService {
       isOverdue,
       ...extra,
     };
-  }
-
-  private sumHours(logs: TaskTimeLog[]): number {
-    return Math.round(logs.reduce((s, l) => s + Number(l.hours || 0), 0) * 100) / 100;
   }
 
   // ---- activity logging ---------------------------------------------------
@@ -535,6 +702,27 @@ export class TasksService {
       companyId: task.companyId,
       metadata: { type: 'TASK_ASSIGNED', taskId: task.id },
     });
+  }
+
+  private priority(value: any): string | null {
+    const p = String(value ?? '').trim().toLowerCase();
+    return PRIORITIES.includes(p) ? p : null;
+  }
+
+  /** True when an incoming value would leave the stored value unchanged. */
+  private sameValue(field: string, current: any, next: any): boolean {
+    const norm = (v: any) => {
+      if (v == null || v === '') return '';
+      if (field === 'deadline' || field === 'dueDate' || field === 'startDate') {
+        const d = new Date(v);
+        return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleDateString('en-CA');
+      }
+      if (field === 'tags') return (Array.isArray(v) ? v : String(v).split(',')).map((t) => String(t).trim()).filter(Boolean).join(',');
+      if (field === 'estimatedHours') return String(Number(v));
+      if (field === 'priority') return String(v).toLowerCase();
+      return String(v);
+    };
+    return norm(current) === norm(next);
   }
 
   private clampProgress(value: any, status: string): number {

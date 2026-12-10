@@ -64,6 +64,34 @@ export class Leave {
   @IsOptional()
   deductDays?: number;
 
+  // ── Leave policy (hr module) ──
+  @Column({ type: 'uuid', nullable: true })
+  leaveTypeId?: string | null;
+
+  /** Working days the leave covers (0.5 for a half day). */
+  @Column({ type: 'float', nullable: true })
+  days?: number | null;
+
+  @Column({ default: false })
+  halfDay?: boolean;
+
+  // ── First-level approval by the reporting manager ──
+  /** null (no manager step) | pending | approved | rejected */
+  @Column({ type: 'varchar', nullable: true })
+  managerStatus?: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  managerEmployeeId?: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  managerName?: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  managerComment?: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  managerActedAt?: Date | null;
+
   @CreateDateColumn()
   createdAt: Date;
 

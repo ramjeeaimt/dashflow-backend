@@ -14,12 +14,15 @@ import { NotificationsModule } from '../notifications/notifications.module';
 
 import { User } from '../users/user.entity';
 import { Leave } from '../leaves/leave.entity';
+import { EmployeeExit } from '../offboarding/employee-exit.entity';
+import { HrModule } from '../hr/hr.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Payroll, Expense, Attendance, Company, Employee, User, Leave]),
+    TypeOrmModule.forFeature([Payroll, Expense, Attendance, Company, Employee, User, Leave, EmployeeExit]),
     AccessControlModule,
     NotificationsModule,
+    HrModule,
   ],
   providers: [FinanceService],
   controllers: [FinanceController, PayrollAliasController],

@@ -372,54 +372,6 @@ export class ProjectsService {
   }
 
   // Tasks
-  async createTask(data: any): Promise<Task> {
-    const taskData = {
-      ...data,
-      deadline: data.dueDate ? new Date(data.dueDate) : undefined,
-    };
-    const newTask = this.taskRepository.create(taskData);
-    const savedTask = await this.taskRepository.save(newTask) as any;
-
-    // 🔥 Real-time Notification for Task Assignment
-    if (savedTask.assigneeId) {
-      try {
-        // We need to fetch the employee to get the userId for notification
-        const assignee = await this.employeeRepository.findOne({
-          where: { id: savedTask.assigneeId },
-          relations: ['user']
-        });
-
-        if (assignee?.userId) {
-          await this.notificationsService.send({
-            title: 'Difmo Pvt Ltd: New Task Assigned',
-            message: `You have been assigned a new task: ${savedTask.title}. Priority: ${savedTask.priority}.`,
-            type: 'both',
-            recipientFilter: 'employees',
-            recipientIds: [assignee.userId],
-            companyId: savedTask.companyId || (assignee.companyId),
-            metadata: {
-              type: 'TASK_ASSIGNED',
-              taskId: savedTask.id,
-              projectId: savedTask.projectId,
-              priority: savedTask.priority
-            }
-          });
-        }
-      } catch (err) {
-        console.error('[ProjectsService] Failed to notify assignee:', err.message);
-      }
-    }
-
-    return savedTask;
-  }
-
-  async findAllTasks(projectId: string): Promise<Task[]> {
-    return this.taskRepository.find({
-      where: { projectId },
-      relations: ['assignee', 'assignee.user'],
-    });
-  }
-
   async findAllTasksByCompany(companyId: string): Promise<Task[]> {
     return this.taskRepository.find({
       where: [
@@ -431,13 +383,6 @@ export class ProjectsService {
     });
   }
 
-  async updateTask(id: string, data: Partial<Task>): Promise<Task | null> {
-    await this.taskRepository.update(id, data);
-    return this.taskRepository.findOne({
-      where: { id },
-      relations: ['assignee'],
-    });
-  }
   async resolveEmployeeNames(assignedPeople: any): Promise<string> {
     try {
       if (!assignedPeople) return '';

@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Attendance } from './attendance.entity';
+import { AttendanceOuting } from './attendance-outing.entity';
+import { Shift, ShiftRosterEntry } from '../hr/hr.entities';
 import { AttendanceService } from './attendance.service';
 import { AttendanceController } from './attendance.controller';
 
@@ -16,7 +18,7 @@ import { MailModule } from '../mail/mail.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Attendance]),
+    TypeOrmModule.forFeature([Attendance, AttendanceOuting, Shift, ShiftRosterEntry]),
     LeavesModule,
     EmployeeModule,
     AccessControlModule,

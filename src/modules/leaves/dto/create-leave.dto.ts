@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsString, IsDateString, IsEnum, IsOptional } from 'class-validator';
+import { IsNotEmpty, IsString, IsDateString, IsEnum, IsOptional, IsBoolean, IsUUID } from 'class-validator';
 
 export class CreateLeaveDto {
   @IsNotEmpty()
@@ -29,6 +29,16 @@ export class CreateLeaveDto {
   @IsNotEmpty()
   @IsString()
   type: string;
+
+  /** Leave policy type (hr module). `type` keeps the readable name. */
+  @IsOptional()
+  @IsUUID()
+  leaveTypeId?: string;
+
+  /** Half a day; only for a single-day leave. */
+  @IsOptional()
+  @IsBoolean()
+  halfDay?: boolean;
 }
 
 export class UpdateLeaveStatusDto {

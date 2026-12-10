@@ -6,6 +6,8 @@ import { CreateLeaveDto, UpdateLeaveStatusDto } from './dto/create-leave.dto';
 import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { LeavePolicyService } from '../hr/leave-policy.service';
+import { HrContext } from '../hr/hr.common';
 
 @Injectable()
 export class LeavesService {
@@ -18,6 +20,8 @@ export class LeavesService {
     @InjectRepository(Attendance)
     private attendanceRepository: Repository<Attendance>,
     private readonly eventEmitter: EventEmitter2,
+    private readonly leavePolicy: LeavePolicyService,
+    private readonly hrContext: HrContext,
   ) { }
 
   // ✅ CREATE LEAVE
@@ -56,14 +60,47 @@ export class LeavesService {
       throw new BadRequestException("Leave already exists in this date range");
     }
 
+    const pendingClash = await this.leavesRepository.findOne({
+      where: {
+        employeeId: employee.id,
+        status: 'PENDING',
+        startDate: LessThanOrEqual(createLeaveDto.endDate),
+        endDate: MoreThanOrEqual(createLeaveDto.startDate),
+      },
+    });
+    if (pendingClash) {
+      throw new BadRequestException("You already have a pending leave request for these dates");
+    }
+
+    // Leave policy: resolves the type, counts working days, checks the balance
+    const prepared = await this.leavePolicy.prepareLeave(employee, createLeaveDto);
+    const hrSettings = await this.hrContext.settings(employee.companyId);
+    const managerStep = Boolean(hrSettings.managerApprovalForLeaves && employee.reportingManagerId);
+
     const leave = this.leavesRepository.create({
       ...createLeaveDto,
+      type: prepared.type || createLeaveDto.type,
+      leaveTypeId: prepared.leaveTypeId,
+      days: prepared.days,
+      halfDay: prepared.halfDay,
+      managerStatus: managerStep ? 'pending' : null,
+      managerEmployeeId: managerStep ? employee.reportingManagerId : null,
       status: 'PENDING', // always default
       employee: employee,
       employeeId: employee.id,
     });
 
     const savedLeave = await this.leavesRepository.save(leave);
+
+    if (managerStep) {
+      const empName = employee.user ? `${employee.user.firstName || ''} ${employee.user.lastName || ''}`.trim() : 'A team member';
+      await this.hrContext.notifyManagerOf(
+        employee,
+        'Leave request from your team',
+        `${empName} asked for ${prepared.days} day(s) of ${savedLeave.type} (${createLeaveDto.startDate} → ${createLeaveDto.endDate}). Open Approvals to decide.`,
+        { type: 'LEAVE_MANAGER_PENDING', leaveId: savedLeave.id },
+      );
+    }
 
     try {
       const empFullName = employee.user 
@@ -164,6 +201,10 @@ export class LeavesService {
     const leave = await this.findOne(id);
 
     leave.status = dto.status.toUpperCase();
+    // HR decided before the reporting manager did
+    if (leave.managerStatus === 'pending' && leave.status !== 'PENDING') {
+      leave.managerStatus = 'skipped';
+    }
     if (dto.adminComment !== undefined) {
       leave.adminComment = dto.adminComment;
     }

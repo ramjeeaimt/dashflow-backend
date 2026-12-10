@@ -58,6 +58,16 @@ export class Expense {
   @Column({ nullable: true })
   attachmentUrl: string;
 
+  // Employee expense claims: which payslip paid it back.
+  @Column({ type: 'uuid', nullable: true })
+  reimbursedPayrollId: string | null;
+
+  @Column({ default: false })
+  isClaim: boolean;
+
+  @Column({ type: 'text', nullable: true })
+  reviewNote: string | null;
+
   @CreateDateColumn()
   createdAt: Date;
 
