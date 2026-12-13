@@ -1,8 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, Between, IsNull, Not } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
+import { Task } from '../projects/entities/task.entity';
+import { normalizeTaskStatus } from '../projects/tasks.service';
+import { Company } from '../companies/company.entity';
+import { GRACE_DAYS, planOf } from '../../common/plans';
 import { NotificationsService } from '../notifications/notifications.service';
 
 /**
@@ -21,6 +25,10 @@ export class ScheduledRemindersService {
   constructor(
     @InjectRepository(Employee)
     private readonly employeeRepo: Repository<Employee>,
+    @InjectRepository(Task)
+    private readonly taskRepo: Repository<Task>,
+    @InjectRepository(Company)
+    private readonly companyRepo: Repository<Company>,
     private readonly notifications: NotificationsService,
   ) {}
 
@@ -135,6 +143,116 @@ export class ScheduledRemindersService {
       this.logger.log(`Daily HR reminders processed for ${employees.length} employees.`);
     } catch (err) {
       this.logger.error(`runDailyReminders failed: ${err?.message}`, err?.stack);
+    }
+  }
+
+  /**
+   * Task deadlines: nudge each assignee once the day before a task is due, and
+   * once on the first day it is overdue. Done tasks are skipped.
+   */
+  @Cron(CronExpression.EVERY_DAY_AT_9AM, { name: 'daily-task-reminders' })
+  async runTaskReminders(): Promise<void> {
+    try {
+      const startOf = (offset: number) => {
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        d.setDate(d.getDate() + offset);
+        return d;
+      };
+      const endOf = (offset: number) => new Date(startOf(offset + 1).getTime() - 1);
+
+      const [dueTomorrow, overdueSinceToday] = await Promise.all([
+        this.taskRepo.find({
+          where: { deadline: Between(startOf(1), endOf(1)), assigneeId: Not(IsNull()) },
+          relations: ['assignee'],
+        }),
+        this.taskRepo.find({
+          where: { deadline: Between(startOf(-1), endOf(-1)), assigneeId: Not(IsNull()) },
+          relations: ['assignee'],
+        }),
+      ]);
+
+      const send = async (task: Task, title: string, message: string, kind: string) => {
+        const userId = task.assignee?.userId;
+        if (!userId || !task.companyId || normalizeTaskStatus(task.status) === 'done') return;
+        await this.notifications
+          .send({
+            title,
+            message,
+            type: 'both',
+            recipientFilter: 'custom',
+            recipientIds: [userId],
+            companyId: task.companyId,
+            metadata: { type: 'TASK_ASSIGNED', kind, taskId: task.id },
+          } as any)
+          .catch((e) => this.logger.error(`${kind} failed for task ${task.id}: ${e?.message}`));
+      };
+
+      for (const t of dueTomorrow) {
+        await send(t, '⏰ Task due tomorrow', `"${t.title}" is due tomorrow.`, 'task-due-soon');
+      }
+      for (const t of overdueSinceToday) {
+        await send(t, '⚠️ Task overdue', `"${t.title}" was due yesterday and is not done yet.`, 'task-overdue');
+      }
+      this.logger.log(
+        `Task reminders: ${dueTomorrow.length} due tomorrow, ${overdueSinceToday.length} newly overdue.`,
+      );
+    } catch (err) {
+      this.logger.error(`runTaskReminders failed: ${err?.message}`, err?.stack);
+    }
+  }
+
+  /**
+   * Subscription reminders to each company's admins: 7, 3 and 1 days before the
+   * package or trial ends, the day it ends (grace starts), and the day the
+   * workspace turns read-only.
+   */
+  @Cron(CronExpression.EVERY_DAY_AT_10AM, { name: 'daily-subscription-reminders' })
+  async runSubscriptionReminders(): Promise<void> {
+    try {
+      const companies = await this.companyRepo.find({ where: { isDeleted: false, status: 'active' } });
+      const DAY = 86400000;
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      let sent = 0;
+      for (const c of companies) {
+        const plan = planOf(c.plan);
+        const raw = plan.id === 'trial' ? c.trialEndsAt : c.subscriptionEndsAt;
+        if (!raw) continue;
+        const end = new Date(raw);
+        const endDay = new Date(end);
+        endDay.setHours(0, 0, 0, 0);
+        const days = Math.round((endDay.getTime() - today.getTime()) / DAY);
+        const what = plan.id === 'trial' ? 'free trial' : `${plan.name} package`;
+        let title = '';
+        let message = '';
+        if ([7, 3, 1].includes(days)) {
+          title = `Your ${what} ends in ${days} day${days === 1 ? '' : 's'}`;
+          message = `${c.name}'s ${what} ends on ${end.toDateString()}. Renew from the Subscription page to keep everything running.`;
+        } else if (days === 0) {
+          title = `Your ${what} ends today`;
+          message = `${c.name}'s ${what} ends today. You have ${GRACE_DAYS} more days before the workspace becomes read-only.`;
+        } else if (days === -GRACE_DAYS) {
+          title = 'Workspace is now read-only';
+          message = `${c.name}'s ${what} ended ${GRACE_DAYS} days ago, so the workspace is now read-only. Activate a package on the Subscription page to continue.`;
+        } else {
+          continue;
+        }
+        await this.notifications
+          .send({
+            title,
+            message,
+            type: 'both',
+            recipientFilter: 'admin',
+            companyId: c.id,
+            metadata: { type: 'SUBSCRIPTION', plan: plan.id, days },
+          } as any)
+          .then(() => sent++)
+          .catch((e) => this.logger.error(`Subscription reminder failed for ${c.id}: ${e?.message}`));
+      }
+      this.logger.log(`Subscription reminders sent: ${sent}.`);
+    } catch (err) {
+      this.logger.error(`runSubscriptionReminders failed: ${err?.message}`, err?.stack);
     }
   }
 }

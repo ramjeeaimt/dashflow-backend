@@ -189,9 +189,11 @@ export class AuthService {
           return null;
         }
         console.log(`[AuthService] Found company: ${company.name}, users: ${company.users?.length}`);
+        // Never send user rows (they carry password hashes) — counts only.
+        const { users, ...safe } = company as any;
         return {
-          ...company,
-          totalEmployees: company.users?.length || 0,
+          ...safe,
+          totalEmployees: users?.length || 0,
           totalDepartments: company.departments?.length || 0,
         };
       })

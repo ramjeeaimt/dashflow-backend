@@ -26,7 +26,9 @@
     "seed:fix-passwords": "node node_modules/ts-node/dist/bin.js src/seed/fix-passwords.ts",
     "seed:fix-passwords:prod": "NODE_ENV=production node node_modules/ts-node/dist/bin.js src/seed/fix-passwords.ts",
     "seed:reset-passwords": "node node_modules/ts-node/dist/bin.js src/seed/reset-passwords-selective.ts",
-    "seed:reset-passwords:prod": "NODE_ENV=production node node_modules/ts-node/dist/bin.js src/seed/reset-passwords-selective.ts"
+    "seed:reset-passwords:prod": "NODE_ENV=production node node_modules/ts-node/dist/bin.js src/seed/reset-passwords-selective.ts",
+    "migrate": "node scripts/run-migrations.js",
+    "migrate:prod": "NODE_ENV=production node scripts/run-migrations.js"
   },
   "dependencies": {
     "@casl/ability": "^6.8.0",

@@ -20,6 +20,11 @@ const MAX_CACHE_ENTRIES = 5_000;
 // changes (e.g. deactivated on exit) instead of waiting out the TTL.
 const userCache = new Map<string, CachedUser>();
 
+/** Forget every cached session, e.g. after a company is blocked or its plan changes. */
+export function clearAuthCache() {
+  userCache.clear();
+}
+
 /** Drop every cached session variant of a user (all active workspaces). */
 export function evictAuthUser(userId: string) {
   for (const key of userCache.keys()) {

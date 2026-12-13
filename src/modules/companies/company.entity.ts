@@ -198,6 +198,16 @@ export class Company {
   @Column({ type: 'text', nullable: true })
   planNote: string | null;
 
+  // Every trial extension, activation and request, newest first:
+  // { id, at, by, action, plan, months, days, amount, reference, paidOn, note, endsAt }
+  @Column({ type: 'jsonb', nullable: true, default: () => "'[]'" })
+  planHistory: any[];
+
+  // An upgrade / renewal asked for by the company's admin, waiting for payment.
+  // { plan, months, message, at, byName, byEmail }
+  @Column({ type: 'jsonb', nullable: true })
+  planRequest: any | null;
+
   @Column({ default: 'active' })
   status: string; // active, blocked
 

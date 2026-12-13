@@ -7,17 +7,23 @@ import {
   Get,
   Request,
   UnauthorizedException,
+  ForbiddenException,
+  NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { UserService } from '../users/user.service';
+import { AuditLogService } from '../audit-logs/audit-log.service';
+import { isPlatformAdmin, isCompanyAdmin, companyIdOf } from '../../common/platform';
 
 @Controller('auth')
 export class AuthController {
   constructor(
     private authService: AuthService,
     private userService: UserService,
+    private auditLogService: AuditLogService,
   ) { }
   //login endpoint that validates the user's credentials and returns a JWT token if valid. It uses the AuthService to perform the validation and token generation. If the credentials are invalid, it throws an UnauthorizedException.
   @Post('login')
@@ -34,28 +40,59 @@ export class AuthController {
       console.warn(`[AuthFlow] Login blocked for deactivated account: ${req.email}`);
       throw new UnauthorizedException('Your account has been deactivated. Please contact your HR team.');
     }
+    if (!isPlatformAdmin(user) && (user.company?.status === 'blocked' || user.company?.isDeleted)) {
+      throw new UnauthorizedException('This workspace has been suspended. Please contact support.');
+    }
 
     const response = await this.authService.login(user);
     console.log(`[AuthFlow] Login SUCCESS for: ${req.email} (Time: ${Date.now() - startTime}ms)`);
     return response;
   }
 
+  /**
+   * Platform admins may sign in as any company user (support). A company admin
+   * may sign in only as a non-admin person in their own company. Platform
+   * admins can never be impersonated. Every use is written to the audit log.
+   */
   @UseGuards(JwtAuthGuard)
   @Post('impersonate')
   async impersonate(@Request() req, @Body('userId') userId: string) {
     const requester = await this.userService.findById(req.user.id);
-    if (!requester) {
-      throw new UnauthorizedException('User not found');
-    }
-    // Role names are stored with inconsistent casing ('Admin' vs 'ADMIN') — compare case-insensitively.
-    const isAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(requester.email) ||
-      requester.roles?.some(r => ['admin', 'super admin'].includes((r.name || '').trim().toLowerCase()));
+    if (!requester) throw new UnauthorizedException('User not found');
+    const target = userId ? await this.userService.findById(userId) : null;
+    if (!target) throw new NotFoundException('User not found');
 
-    if (!isAdmin) {
-      throw new UnauthorizedException('Only admins can impersonate');
+    const platform = isPlatformAdmin(requester);
+    if (isPlatformAdmin(target) || target.id === requester.id) {
+      throw new ForbiddenException('You cannot sign in as this account.');
+    }
+    if (!platform) {
+      if (!isCompanyAdmin(requester)) {
+        throw new ForbiddenException('Only admins can sign in as another user.');
+      }
+      const sameCompany =
+        companyIdOf(req.user) &&
+        (target.company?.id === companyIdOf(req.user) ||
+          (target.companies || []).some((c) => c.id === companyIdOf(req.user)));
+      if (!sameCompany) throw new NotFoundException('User not found');
+      if (isCompanyAdmin(target)) {
+        throw new ForbiddenException('You cannot sign in as another admin.');
+      }
+    }
+    if (target.isActive === false) {
+      throw new BadRequestException('That account is deactivated.');
     }
 
-    return this.authService.impersonate(userId);
+    await this.auditLogService
+      .log(requester.id, 'impersonate', 'user', {
+        targetUserId: target.id,
+        targetEmail: target.email,
+        targetCompanyId: target.company?.id || null,
+        byPlatformAdmin: platform,
+      })
+      .catch(() => undefined);
+
+    return this.authService.impersonate(target.id);
   }
 
   @Post('register')

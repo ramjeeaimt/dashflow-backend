@@ -21,7 +21,13 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 import { DocumentsService } from './documents.service';
-import { CreateDocumentDto, PublishDocumentDto, UpdateDocumentDto } from './dto/documents.dto';
+import {
+  CreateDocumentBrandDto,
+  CreateDocumentDto,
+  PublishDocumentDto,
+  UpdateDocumentBrandDto,
+  UpdateDocumentDto,
+} from './dto/documents.dto';
 
 const Valid = new ValidationPipe({ whitelist: true, transform: true });
 
@@ -66,6 +72,40 @@ export class DocumentsController {
   @ManageDocuments()
   recipients(@Request() req: any) {
     return this.service.recipients(req.user);
+  }
+
+  @Get('brands')
+  @ManageDocuments()
+  listBrands(@Request() req: any) {
+    return this.service.listBrands(req.user);
+  }
+
+  @Post('brands')
+  @ManageDocuments()
+  createBrand(@Request() req: any, @Body(Valid) dto: CreateDocumentBrandDto) {
+    return this.service.createBrand(req.user, dto);
+  }
+
+  @Patch('brands/:id')
+  @ManageDocuments()
+  updateBrand(
+    @Request() req: any,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(Valid) dto: UpdateDocumentBrandDto,
+  ) {
+    return this.service.updateBrand(req.user, id, dto);
+  }
+
+  @Patch('brands/:id/activate')
+  @ManageDocuments()
+  activateBrand(@Request() req: any, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.activateBrand(req.user, id);
+  }
+
+  @Delete('brands/:id')
+  @ManageDocuments()
+  removeBrand(@Request() req: any, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.removeBrand(req.user, id);
   }
 
   @Get('deliveries')

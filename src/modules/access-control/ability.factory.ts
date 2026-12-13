@@ -48,6 +48,9 @@ export class AbilityFactory {
       // Allow regular employees to create attendance (check-in)
       can(Action.Create, 'attendance' as any, { employeeId: user.id } as any);
       can(Action.Update, 'attendance' as any, { employeeId: user.id } as any);
+      // Everyone works on tasks. TasksService limits each person to the tasks
+      // they created, are assigned, or that sit in one of their projects.
+      can(Action.Read, 'task' as any);
     }
 
     if (user.roles) {

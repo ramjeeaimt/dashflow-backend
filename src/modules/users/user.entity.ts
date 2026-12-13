@@ -74,6 +74,13 @@ export class User {
     }
   }
 
+  /** Never let a password hash reach an API response, whatever route returns a user. */
+  toJSON() {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password, ...rest } = this as any;
+    return rest;
+  }
+
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;

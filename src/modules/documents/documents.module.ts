@@ -6,7 +6,7 @@ import { Company } from '../companies/company.entity';
 import { EmployeeExit } from '../offboarding/employee-exit.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AccessControlModule } from '../access-control/access-control.module';
-import { CompanyDocument, DocumentAcknowledgement, DocumentDelivery } from './document.entities';
+import { CompanyDocument, DocumentAcknowledgement, DocumentBrand, DocumentDelivery } from './document.entities';
 import { DocumentsService } from './documents.service';
 import { DocumentsController, SharedDocumentsController } from './documents.controller';
 
@@ -16,6 +16,7 @@ import { DocumentsController, SharedDocumentsController } from './documents.cont
       CompanyDocument,
       DocumentDelivery,
       DocumentAcknowledgement,
+      DocumentBrand,
       Employee,
       Client,
       Company,

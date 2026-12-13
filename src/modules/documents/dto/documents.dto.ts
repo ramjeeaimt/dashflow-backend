@@ -134,3 +134,38 @@ export class SendDocumentDto {
   @IsBoolean()
   requireAcknowledgement?: boolean;
 }
+
+export class CreateDocumentBrandDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name: string;
+
+  @IsOptional()
+  @IsString()
+  logo?: string | null;
+
+  @IsOptional()
+  @IsString()
+  signature?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+}
+
+export class UpdateDocumentBrandDto {
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  logo?: string | null;
+
+  @IsOptional()
+  @IsString()
+  signature?: string | null;
+}

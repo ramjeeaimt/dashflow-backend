@@ -1,3 +1,4 @@
+import { isReservedRoleName } from '../../common/platform';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
@@ -94,8 +95,23 @@ export class UserService {
   }
 
   // FIND ROLES BY IDS
-  async findRolesByIds(ids: string[]): Promise<Role[]> {
-    return this.roleRepository.find({ where: { id: In(ids) } });
+  /**
+   * Roles that may be handed to a user of `companyId`: that company's own roles
+   * or shared global ones — never another company's, never a reserved
+   * platform role such as "Super Admin".
+   */
+  async findRolesByIds(ids: string[], companyId?: string | null): Promise<Role[]> {
+    if (!ids?.length) return [];
+    const roles = await this.roleRepository.find({ where: { id: In(ids) } });
+    // Older installs share the default Employee / Manager roles across
+    // companies, so those names stay assignable wherever they live.
+    const shared = ['employee', 'manager'];
+    return roles.filter(
+      (r) =>
+        !isReservedRoleName(r.name) &&
+        (!r.companyId || !companyId || r.companyId === companyId ||
+          shared.includes(String(r.name || '').trim().toLowerCase())),
+    );
   }
 
   // FIND PERMISSIONS BY IDS
@@ -104,8 +120,15 @@ export class UserService {
   }
 
   // FIND ROLE BY NAME
-  async findRoleByName(name: string): Promise<Role | null> {
-    return this.roleRepository.findOne({ where: { name } });
+  /** Prefers the company's own role of that name, then a global one, then any. */
+  async findRoleByName(name: string, companyId?: string | null): Promise<Role | null> {
+    const roles = await this.roleRepository.find({ where: { name } });
+    return (
+      (companyId && roles.find((r) => r.companyId === companyId)) ||
+      roles.find((r) => !r.companyId) ||
+      roles[0] ||
+      null
+    );
   }
 
   // ASSIGN ROLE TO USER

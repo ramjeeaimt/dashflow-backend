@@ -85,7 +85,7 @@ export class ProjectsController {
   }
 
   @Put('tasks/:id')
-  @CheckAbilities({ action: Action.Update, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async updateTask(@Param('id') id: string, @Body() data: any, @Request() req: any) {
     const actor = await this.tasksService.resolveActor(req.user);
     return this.tasksService.updateTask(id, data || {}, actor);

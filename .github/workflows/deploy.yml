@@ -37,7 +37,7 @@ jobs:
             -e "ssh -i ~/.ssh/deploy_key -p $VPS_PORT" \
             ./ "$VPS_USER@${{ secrets.VPS_HOST }}:$VPS_PATH/"
           ssh -i ~/.ssh/deploy_key -p "$VPS_PORT" "$VPS_USER@${{ secrets.VPS_HOST }}" \
-            "cd $VPS_PATH && npm install --no-audit --no-fund && npm run build && pm2 restart dashflow-backend"
+            "cd $VPS_PATH && npm install --no-audit --no-fund && npm run build && npm run migrate:prod && pm2 restart dashflow-backend"
       - name: Cleanup SSH key
         if: always()
         run: rm -f ~/.ssh/deploy_key

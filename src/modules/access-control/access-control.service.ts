@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { Role } from './role.entity';
@@ -154,7 +154,7 @@ export class AccessControlService {
     // Case-insensitive — role names exist in the DB as 'Admin' AND 'ADMIN'.
     const protectedRoles = ['admin', 'super admin'];
     if (protectedRoles.includes((role.name || '').trim().toLowerCase())) {
-      throw new Error('Cannot delete system-protected roles');
+      throw new BadRequestException('The Admin role cannot be deleted.');
     }
 
     return this.roleRepository.remove(role);

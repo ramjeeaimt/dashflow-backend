@@ -22,12 +22,15 @@ import { isOriginAllowed } from '../../setup';
 import {
   CompanyDocument,
   DocumentAcknowledgement,
+  DocumentBrand,
   DocumentDelivery,
 } from './document.entities';
 import {
+  CreateDocumentBrandDto,
   CreateDocumentDto,
   PublishDocumentDto,
   SendDocumentDto,
+  UpdateDocumentBrandDto,
   UpdateDocumentDto,
 } from './dto/documents.dto';
 
@@ -68,6 +71,8 @@ export class DocumentsService {
     private readonly deliveryRepo: Repository<DocumentDelivery>,
     @InjectRepository(DocumentAcknowledgement)
     private readonly ackRepo: Repository<DocumentAcknowledgement>,
+    @InjectRepository(DocumentBrand)
+    private readonly brandRepo: Repository<DocumentBrand>,
     @InjectRepository(Employee)
     private readonly employeeRepo: Repository<Employee>,
     @InjectRepository(Client)
@@ -153,6 +158,21 @@ export class DocumentsService {
       address: [company.address, company.city, company.postalCode, company.country].filter(Boolean).join(', '),
       signature: company.payslipSignature || null,
     };
+  }
+
+  /** Push the active brand onto Company so every document bind stays in sync. */
+  private async syncCompanyBrand(companyId: string, brand: DocumentBrand) {
+    await this.companyRepo.update(companyId, {
+      logo: brand.logo || null,
+      payslipSignature: brand.signature || null,
+    } as any);
+  }
+
+  private async loadBrand(user: any, id: string) {
+    const brand = await this.brandRepo.findOne({ where: { id } });
+    if (!brand) throw new NotFoundException('Branding pack not found');
+    this.assertSameCompany(user, brand.companyId);
+    return brand;
   }
 
   // ── Library (admin / HR) ───────────────────────────────────────────────
@@ -750,5 +770,110 @@ export class DocumentsService {
     } catch (err: any) {
       this.logger.warn(`Document notification failed: ${err?.message}`);
     }
+  }
+
+  // ── Branding packs (logo + signature) ──────────────────────────────────
+
+  async listBrands(user: any) {
+    const companyId = this.requireCompany(user);
+    let brands = await this.brandRepo.find({
+      where: { companyId },
+      order: { updatedAt: 'DESC' },
+    });
+
+    // Seed a Default pack from the company's current logo/signature once.
+    if (!brands.length) {
+      const company = await this.companyRepo.findOne({ where: { id: companyId } });
+      if (company?.logo || company?.payslipSignature) {
+        const seeded = await this.brandRepo.save(
+          this.brandRepo.create({
+            companyId,
+            name: 'Default',
+            logo: company.logo || null,
+            signature: company.payslipSignature || null,
+            isActive: true,
+            createdById: user.id,
+            createdByName: fullName(user),
+          }),
+        );
+        brands = [seeded];
+      }
+    }
+
+    return brands;
+  }
+
+  async createBrand(user: any, dto: CreateDocumentBrandDto) {
+    const companyId = this.requireCompany(user);
+    if (!dto.logo && !dto.signature) {
+      throw new BadRequestException('Upload a logo or a signature (or both)');
+    }
+
+    const existing = await this.brandRepo.count({ where: { companyId } });
+    const makeActive = dto.isActive === true || existing === 0;
+
+    if (makeActive) {
+      await this.brandRepo.update({ companyId }, { isActive: false });
+    }
+
+    const brand = await this.brandRepo.save(
+      this.brandRepo.create({
+        companyId,
+        name: dto.name.trim(),
+        logo: dto.logo || null,
+        signature: dto.signature || null,
+        isActive: makeActive,
+        createdById: user.id,
+        createdByName: fullName(user),
+      }),
+    );
+
+    if (makeActive) await this.syncCompanyBrand(companyId, brand);
+    return brand;
+  }
+
+  async updateBrand(user: any, id: string, dto: UpdateDocumentBrandDto) {
+    const brand = await this.loadBrand(user, id);
+    if (dto.name !== undefined) brand.name = dto.name.trim();
+    if (dto.logo !== undefined) brand.logo = dto.logo || null;
+    if (dto.signature !== undefined) brand.signature = dto.signature || null;
+    if (!brand.logo && !brand.signature) {
+      throw new BadRequestException('A branding pack needs at least a logo or a signature');
+    }
+    const saved = await this.brandRepo.save(brand);
+    if (saved.isActive) await this.syncCompanyBrand(saved.companyId, saved);
+    return saved;
+  }
+
+  async activateBrand(user: any, id: string) {
+    const brand = await this.loadBrand(user, id);
+    await this.brandRepo.update({ companyId: brand.companyId }, { isActive: false });
+    brand.isActive = true;
+    const saved = await this.brandRepo.save(brand);
+    await this.syncCompanyBrand(brand.companyId, saved);
+    return saved;
+  }
+
+  async removeBrand(user: any, id: string) {
+    const brand = await this.loadBrand(user, id);
+    const wasActive = brand.isActive;
+    const companyId = brand.companyId;
+    await this.brandRepo.remove(brand);
+
+    if (wasActive) {
+      const next = await this.brandRepo.findOne({
+        where: { companyId },
+        order: { updatedAt: 'DESC' },
+      });
+      if (next) {
+        next.isActive = true;
+        await this.brandRepo.save(next);
+        await this.syncCompanyBrand(companyId, next);
+      } else {
+        await this.companyRepo.update(companyId, { logo: null, payslipSignature: null } as any);
+      }
+    }
+
+    return { ok: true };
   }
 }

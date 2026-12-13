@@ -15,6 +15,7 @@ import { Project } from './entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { EmployeeService } from '../employees/employee.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AbilityFactory, Action } from '../access-control/ability.factory';
 
 const PRIVILEGED_ROLES = new Set([
   'admin',
@@ -101,6 +102,7 @@ export interface TaskActor {
   companyId: string;
   employeeId: string | null;
   privileged: boolean;
+  canCreate: boolean;
 }
 
 @Injectable()
@@ -122,6 +124,7 @@ export class TasksService {
     private readonly employeeRepository: Repository<Employee>,
     private readonly employeeService: EmployeeService,
     private readonly notificationsService: NotificationsService,
+    private readonly abilityFactory: AbilityFactory,
   ) {}
 
   // ---- actor resolution ---------------------------------------------------
@@ -130,7 +133,18 @@ export class TasksService {
     const roleNames: string[] = (user?.roles || []).map((r: any) =>
       String(r?.name || r).toLowerCase(),
     );
-    const privileged = roleNames.some((r) => PRIVILEGED_ROLES.has(r));
+    // Managers by role name, or anyone whose role grants `update task`, run the
+    // whole board: they see every task in the company and can edit any of them.
+    let canUpdateAny = false;
+    let canCreate = false;
+    try {
+      const ability = this.abilityFactory.createForUser(user);
+      canUpdateAny = ability.can(Action.Update, 'task');
+      canCreate = ability.can(Action.Create, 'task');
+    } catch {
+      /* fall back to role names */
+    }
+    const privileged = roleNames.some((r) => PRIVILEGED_ROLES.has(r)) || canUpdateAny;
 
     let employeeId: string | null = null;
     try {
@@ -146,6 +160,7 @@ export class TasksService {
       companyId: user.company?.id,
       employeeId,
       privileged,
+      canCreate: privileged || canCreate,
     };
   }
 

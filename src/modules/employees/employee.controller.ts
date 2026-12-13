@@ -1,3 +1,4 @@
+import { isPlatformAdmin, companyIdOf } from '../../common/platform';
 import { Patch,
   Controller,
   Get,
@@ -10,6 +11,7 @@ import { Patch,
   UseGuards,
   Request,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import { EmployeeService } from './employee.service';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
@@ -23,28 +25,61 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 export class EmployeeController {
   constructor(private readonly employeeService: EmployeeService) { }
 
+  /** Can this user see every employee of their company (not just themself)? */
+  private canViewAll(user: any) {
+    return isPlatformAdmin(user) || (user?.roles || []).some((role: any) =>
+      ['super admin', 'admin', 'ceo', 'cfo', 'manager', 'hr'].includes(String(role?.name || '').toLowerCase()),
+    );
+  }
+
+  /** Loads an employee of the caller's own company, or 404s. */
+  private async inMyCompany(id: string, req: any) {
+    const employee = await this.employeeService.findOne(id);
+    if (!employee) throw new NotFoundException('Employee not found');
+    if (!isPlatformAdmin(req.user) && employee.companyId !== companyIdOf(req.user)) {
+      throw new NotFoundException('Employee not found');
+    }
+    return employee;
+  }
+
   @Post()
   @CheckAbilities({ action: Action.Create, subject: 'employee' })
-  async create(@Body() createEmployeeDto: CreateEmployeeDto) {
+  async create(@Body() createEmployeeDto: CreateEmployeeDto, @Request() req: any) {
+    // A company admin always adds people to their own company.
+    if (!isPlatformAdmin(req.user) || !createEmployeeDto.companyId) {
+      const companyId = companyIdOf(req.user);
+      if (!companyId) throw new ForbiddenException('This account is not attached to a company.');
+      createEmployeeDto.companyId = companyId;
+    }
     return this.employeeService.create(createEmployeeDto);
   }
 
 
   @Post('sync-roles')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
-  async syncRoles(@Body('companyId') companyId: string) {
-    return this.employeeService.fixEmployeeRoles(companyId);
+  async syncRoles(@Body('companyId') companyId: string, @Request() req: any) {
+    return this.employeeService.fixEmployeeRoles((isPlatformAdmin(req.user) ? companyId : companyIdOf(req.user)) || undefined);
   }
 
   @Post('bulk-managers')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
-  async bulkManagers(@Body('employeeIds') ids: string[]) {
-    return this.employeeService.bulkAssignManagers(ids);
+  async bulkManagers(@Body('employeeIds') ids: string[], @Request() req: any) {
+    const mine: string[] = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      try {
+        await this.inMyCompany(id, req);
+        mine.push(id);
+      } catch {
+        /* skip other companies' people */
+      }
+    }
+    return this.employeeService.bulkAssignManagers(mine);
   }
 
   @Delete(':id/manager-role')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
-  async revokeManager(@Param('id') id: string) {
+  async revokeManager(@Param('id') id: string, @Request() req: any) {
+    await this.inMyCompany(id, req);
     return this.employeeService.revokeManagerRole(id);
   }
 
@@ -72,10 +107,8 @@ export class EmployeeController {
   @Get()
   async findAll(@Query() query: any, @Request() req: any) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const canViewAll = isSuperAdmin || user.roles?.some((role) =>
-      ['super admin', 'admin', 'ceo', 'cfo', 'manager', 'hr'].includes(role.name.toLowerCase())
-    );
+    const isSuperAdmin = isPlatformAdmin(user);
+    const canViewAll = this.canViewAll(user);
 
     // If not admin/management, they can ONLY read their own record
     if (!canViewAll) {
@@ -95,9 +128,12 @@ export class EmployeeController {
 
   @Get(':id')
   @CheckAbilities({ action: Action.Read, subject: 'employee' })
-  async findOne(@Param('id') id: string) {
-    const employee = await this.employeeService.findOne(id);
-    return employee ? this.transformEmployee(employee) : null;
+  async findOne(@Param('id') id: string, @Request() req: any) {
+    const employee = await this.inMyCompany(id, req);
+    if (!this.canViewAll(req.user) && employee.userId !== req.user?.id) {
+      throw new ForbiddenException('You can only view your own employee record.');
+    }
+    return this.transformEmployee(employee);
   }
 
   @Put(':id')
@@ -105,7 +141,10 @@ export class EmployeeController {
   async update(
     @Param('id') id: string,
     @Body() updateEmployeeDto: UpdateEmployeeDto,
+    @Request() req: any,
   ) {
+    await this.inMyCompany(id, req);
+    if (!isPlatformAdmin(req.user)) delete (updateEmployeeDto as any).companyId;
     const employee = await this.employeeService.update(id, updateEmployeeDto);
     return employee ? this.transformEmployee(employee) : null;
   }
@@ -153,13 +192,15 @@ export class EmployeeController {
 
   @Patch(':id/status')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
-  async setStatus(@Param('id') id: string, @Body('status') status: string) {
+  async setStatus(@Param('id') id: string, @Body('status') status: string, @Request() req: any) {
+    await this.inMyCompany(id, req);
     return this.employeeService.setStatus(id, status);
   }
 
   @Delete(':id')
   @CheckAbilities({ action: Action.Delete, subject: 'employee' })
-  async remove(@Param('id') id: string) {
+  async remove(@Param('id') id: string, @Request() req: any) {
+    await this.inMyCompany(id, req);
     return this.employeeService.remove(id);
   }
 }

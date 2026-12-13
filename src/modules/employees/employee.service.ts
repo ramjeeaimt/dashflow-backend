@@ -1,4 +1,5 @@
-import { Injectable, ConflictException } from '@nestjs/common';
+import { planOf } from '../../common/plans';
+import { Injectable, ConflictException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Employee } from './employee.entity';
@@ -51,11 +52,24 @@ export class EmployeeService {
       this.companyRepository.findOne({
         where: { id: createEmployeeDto.companyId }
       }),
-      (roleIds && roleIds.length > 0) ? this.userService.findRoleByName('Employee') : Promise.resolve(null)
+      (roleIds && roleIds.length > 0) ? this.userService.findRoleByName('Employee', createEmployeeDto.companyId) : Promise.resolve(null)
     ]);
 
     if (existingCode) {
       throw new ConflictException(`Employee ID "${employeeCodeUpper}" is already in use.`);
+    }
+
+    // Package limit on how many active people a company can have.
+    if (company) {
+      const plan = planOf((company as any).plan);
+      if (plan.maxEmployees != null) {
+        const active = await this.countActiveByCompany(company.id);
+        if (active >= plan.maxEmployees) {
+          throw new ForbiddenException(
+            `The ${plan.name} package allows up to ${plan.maxEmployees} active employees. Upgrade the package on the Subscription page to add more.`,
+          );
+        }
+      }
     }
 
     let userObj: any = null;
@@ -106,7 +120,7 @@ export class EmployeeService {
         if (employeeRole && !finalRoleIds.includes(employeeRole.id)) {
           finalRoleIds.push(employeeRole.id);
         }
-        return this.userService.findRolesByIds(finalRoleIds);
+        return this.userService.findRolesByIds(finalRoleIds, (dto as any).companyId || null);
       };
 
       const fetchPerms = async () => {
@@ -436,7 +450,7 @@ export class EmployeeService {
           let isRolesChanged = false;
           if (roleIds) {
             // ENSURE "Employee" role is always assigned (Real-World RBAC Logic)
-            const employeeRole = await this.userService.findRoleByName('Employee');
+            const employeeRole = await this.userService.findRoleByName('Employee', employee.companyId);
             const finalRoleIds = [...roleIds];
             if (employeeRole && !finalRoleIds.includes(employeeRole.id)) {
               finalRoleIds.push(employeeRole.id);
@@ -447,7 +461,7 @@ export class EmployeeService {
               !finalRoleIds.every(id => oldRoleIds.includes(id)) ||
               !oldRoleIds.every(id => finalRoleIds.includes(id));
 
-            user.roles = await this.userService.findRolesByIds(finalRoleIds);
+            user.roles = await this.userService.findRolesByIds(finalRoleIds, employee.companyId || null);
           }
           if (permissionIds) {
             user.permissions = await this.userService.findPermissionsByIds(

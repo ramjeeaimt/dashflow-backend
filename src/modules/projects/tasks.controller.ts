@@ -19,6 +19,11 @@ import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 
 /**
+ * Route guards only require `read task` (which every signed-in user has) for
+ * everything except creating. Who may see or change a particular task is
+ * decided in TasksService: assignees and project members can move it along,
+ * its creator or anyone with `update task` can edit or delete it.
+ *
  * Advanced task board API — list/kanban/calendar data, plus per-task detail,
  * comments, activity log and time tracking. Visibility and assignment are
  * enforced in the service from the resolved actor, so every handler threads
@@ -58,7 +63,7 @@ export class TasksController {
   }
 
   @Put(':id')
-  @CheckAbilities({ action: Action.Update, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async update(@Param('id') id: string, @Body() data: any, @Request() req: any) {
     const actor = await this.tasksService.resolveActor(req.user);
     return this.tasksService.updateTask(id, data, actor);
@@ -66,7 +71,7 @@ export class TasksController {
 
   // Kanban drag: move a card to a column at a position.
   @Patch(':id/move')
-  @CheckAbilities({ action: Action.Update, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async move(
     @Param('id') id: string,
     @Body() body: { status: string; order: number },
@@ -77,7 +82,7 @@ export class TasksController {
   }
 
   @Delete(':id')
-  @CheckAbilities({ action: Action.Delete, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async remove(@Param('id') id: string, @Request() req: any) {
     const actor = await this.tasksService.resolveActor(req.user);
     return this.tasksService.deleteTask(id, actor);

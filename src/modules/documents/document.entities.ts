@@ -177,6 +177,45 @@ export class DocumentDelivery {
   revokedAt: Date | null;
 }
 
+/**
+ * Logo + signature pack for documents. Companies can keep several packs;
+ * activating one copies logo/signature onto Company so every document that
+ * binds company_logo / company_signature stays on brand.
+ */
+@Entity('document_brands')
+export class DocumentBrand {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Index()
+  @Column({ nullable: true })
+  companyId: string;
+
+  @Column({ length: 120 })
+  name: string;
+
+  @Column({ type: 'text', nullable: true })
+  logo: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  signature: string | null;
+
+  @Column({ default: false })
+  isActive: boolean;
+
+  @Column({ nullable: true })
+  createdById: string;
+
+  @Column({ nullable: true })
+  createdByName: string;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+
 /** An employee confirming they have read a published policy. */
 @Entity('document_acknowledgements')
 @Unique('UQ_document_ack_user', ['documentId', 'userId'])

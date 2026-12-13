@@ -68,7 +68,7 @@ import { EmailTemplate } from './modules/email-templates/email-template.entity';
 import { EmailTemplatesModule } from './modules/email-templates/email-templates.module';
 import { EmployeeExit } from './modules/offboarding/employee-exit.entity';
 import { OffboardingModule } from './modules/offboarding/offboarding.module';
-import { CompanyDocument, DocumentAcknowledgement, DocumentDelivery } from './modules/documents/document.entities';
+import { CompanyDocument, DocumentAcknowledgement, DocumentBrand, DocumentDelivery } from './modules/documents/document.entities';
 import { DocumentsModule } from './modules/documents/documents.module';
 
 @Module({
@@ -142,6 +142,7 @@ import { DocumentsModule } from './modules/documents/documents.module';
           CompanyDocument,
           DocumentDelivery,
           DocumentAcknowledgement,
+          DocumentBrand,
           OvertimeRequest,
           ...HR_ENTITIES,
         ];

@@ -4,6 +4,7 @@ import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
+import { AuditLogModule } from '../audit-logs/audit-log.module';
 import { CompanyModule } from '../companies/company.module';
 import { UserModule } from '../users/user.module';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -16,6 +17,7 @@ import { ForgotPasswordModule } from './forgot-password/forgot-password.module';
 @Module({
   imports: [
     CompanyModule,
+    AuditLogModule,
     UserModule,
     ForgotPasswordModule,
     AccessControlModule,
