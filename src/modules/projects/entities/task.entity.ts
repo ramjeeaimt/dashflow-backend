@@ -90,7 +90,7 @@ export class Task {
   @Column({ type: 'timestamp', nullable: true })
   lastReminderAt: Date | null;
 
-  @Column({ nullable: true })
+  @Column({ type: 'varchar', nullable: true })
   reminderUserId: string | null;
 
   @CreateDateColumn()
