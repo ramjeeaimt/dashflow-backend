@@ -16,6 +16,7 @@ import { TasksController } from './tasks.controller';
 import { AccessControlModule } from '../access-control/access-control.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { EmployeeModule } from '../employees/employee.module';
+import { ScheduledRemindersModule } from '../scheduled-reminders/scheduled-reminders.module';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { EmployeeModule } from '../employees/employee.module';
     AccessControlModule,
     NotificationsModule,
     EmployeeModule,
+    ScheduledRemindersModule,
   ],
   providers: [ProjectsService, TasksService],
   controllers: [ProjectsController, TasksController],

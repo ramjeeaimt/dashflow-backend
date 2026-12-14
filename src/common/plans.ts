@@ -13,13 +13,14 @@ export interface PlanDef {
   name: string;
   monthlyPrice: number | null; // INR; null = custom quote
   maxEmployees: number | null; // null = unlimited
+  aiMonthlyTokens: number;
 }
 
 export const PLANS: Record<string, PlanDef> = {
-  trial: { id: 'trial', name: 'Free trial', monthlyPrice: 0, maxEmployees: 25 },
-  basic: { id: 'basic', name: 'Basic', monthlyPrice: 1999, maxEmployees: 10 },
-  business: { id: 'business', name: 'Business', monthlyPrice: 4999, maxEmployees: null },
-  enterprise: { id: 'enterprise', name: 'Enterprise', monthlyPrice: null, maxEmployees: null },
+  trial: { id: 'trial', name: 'Free trial', monthlyPrice: 0, maxEmployees: 25, aiMonthlyTokens: 20_000 },
+  basic: { id: 'basic', name: 'Basic', monthlyPrice: 1999, maxEmployees: 10, aiMonthlyTokens: 80_000 },
+  business: { id: 'business', name: 'Business', monthlyPrice: 4999, maxEmployees: null, aiMonthlyTokens: 300_000 },
+  enterprise: { id: 'enterprise', name: 'Enterprise', monthlyPrice: null, maxEmployees: null, aiMonthlyTokens: 2_000_000 },
 };
 
 export const planOf = (id?: string | null): PlanDef => PLANS[String(id || 'trial').toLowerCase()] || PLANS.trial;

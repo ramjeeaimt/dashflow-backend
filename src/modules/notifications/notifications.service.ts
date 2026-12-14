@@ -63,14 +63,29 @@ export class NotificationsService implements OnModuleInit {
     // ─── FCM Token Management ────────────────────────────────────────────────────
 
     async saveFcmToken(userId: string, token: string, platform = 'web', deviceId?: string) {
-        const existing = await this.fcmTokenRepo.findOne({ where: { userId, platform } });
-        if (existing) {
-            existing.token = token;
-            existing.deviceId = (deviceId ?? undefined) as any;
-            return this.fcmTokenRepo.save(existing);
+        const clean = String(token || '').trim();
+        if (!clean) return null;
+
+        // A registration token belongs to one install. Keep every device, and
+        // move the row when the same phone signs into a different account.
+        const byToken = await this.fcmTokenRepo.findOne({ where: { token: clean } });
+        if (byToken) {
+            byToken.userId = userId;
+            byToken.platform = platform || byToken.platform;
+            if (deviceId) byToken.deviceId = deviceId;
+            return this.fcmTokenRepo.save(byToken);
         }
-        const entry = this.fcmTokenRepo.create({ userId, token, platform, deviceId });
-        return this.fcmTokenRepo.save(entry);
+        if (deviceId) {
+            const byDevice = await this.fcmTokenRepo.findOne({ where: { userId, deviceId } });
+            if (byDevice) {
+                byDevice.token = clean;
+                byDevice.platform = platform || byDevice.platform;
+                return this.fcmTokenRepo.save(byDevice);
+            }
+        }
+        return this.fcmTokenRepo.save(
+            this.fcmTokenRepo.create({ userId, token: clean, platform: platform || 'web', deviceId }),
+        );
     }
 
     async removeFcmToken(userId: string, token: string) {
@@ -159,16 +174,191 @@ export class NotificationsService implements OnModuleInit {
             });
         }
 
-        try {
-            const response = await messaging.sendEachForMulticast({
-                tokens,
-                notification: {
-                    title,
-                    body: message,
-                },
+        const tone = this.alertTone(metadata);
+        cleanMetadata.kind = 'arrival';
+        cleanMetadata.overlay = '1';
+        cleanMetadata.tone = tone;
+        cleanMetadata.title = title;
+        cleanMetadata.body = message;
+
+        const android = userTokens.filter((row) => row.platform === 'android').map((row) => row.token);
+        const ios = userTokens.filter((row) => row.platform === 'ios').map((row) => row.token);
+        const other = userTokens
+            .filter((row) => row.platform !== 'android' && row.platform !== 'ios')
+            .map((row) => row.token);
+
+        // Android is data-only so the app can ring the matching sound, vibrate,
+        // and draw the overlay even when the process was closed.
+        if (android.length) {
+            await this.multicast({
+                tokens: android,
                 data: cleanMetadata,
+                android: { priority: 'high', ttl: 60 * 60 * 1000 },
             });
-            this.logger.log(`[FCM] Successfully sent push notifications. Success: ${response.successCount}, Failure: ${response.failureCount}`);
+        }
+        if (ios.length) {
+            await this.multicast({
+                tokens: ios,
+                data: cleanMetadata,
+                notification: { title, body: message },
+                apns: {
+                    headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+                    payload: { aps: { sound: `tone_${tone}.wav`, badge: 1 } },
+                },
+            });
+        }
+        if (other.length) {
+            await this.multicast({
+                tokens: other,
+                data: cleanMetadata,
+                notification: { title, body: message },
+            });
+        }
+    }
+
+    /** Which ringtone the phone should use for this push. */
+    private alertTone(metadata: any): 'payslip' | 'task' | 'general' {
+        const type = `${metadata?.type || ''} ${metadata?.kind || ''}`.toUpperCase();
+        if (/PAYROLL|PAYSLIP|SALARY/.test(type)) return 'payslip';
+        if (/TASK/.test(type)) return 'task';
+        return 'general';
+    }
+
+    /**
+     * Repeating task alarm. Data-only on Android so the app can show a popup
+     * that keeps ringing. iOS gets a visible alert because a data-only push
+     * is not shown when the app is closed. No email and no history row —
+     * this fires every couple of minutes until the task is finished.
+     */
+    async sendTaskAlarm(
+        userId: string,
+        payload: { title: string; body: string; count: number; taskId: string; taskIds: string[] },
+        options?: { inbox?: boolean },
+    ): Promise<void> {
+        const data: Record<string, string> = {
+            kind: 'task-alarm',
+            action: 'ring',
+            userId,
+            taskId: payload.taskId,
+            taskIds: payload.taskIds.join(','),
+            count: String(payload.count),
+            title: payload.title,
+            body: payload.body,
+            sentAt: String(Date.now()),
+        };
+        await this.pushToDevices(userId, data, {
+            title: payload.title,
+            body: payload.body,
+            badge: payload.count,
+            alertOnIos: true,
+            ttlMs: 2 * 60 * 1000,
+        });
+        if (options?.inbox) await this.upsertAlarmInbox(userId, payload.title, payload.body, payload.taskId);
+    }
+
+    /** Tells every device to silence the task alarm. */
+    async stopTaskAlarm(userId: string): Promise<void> {
+        await this.pushToDevices(userId, {
+            kind: 'task-alarm',
+            action: 'stop',
+            userId,
+            sentAt: String(Date.now()),
+        }, { alertOnIos: false, ttlMs: 24 * 60 * 60 * 1000 });
+        if (!this.firestore) return;
+        await this.firestore
+            .collection('notifications')
+            .doc(`task-alarm-${userId}`)
+            .delete()
+            .catch((err) => this.logger.warn(`Alarm inbox clear failed: ${err?.message}`));
+    }
+
+    private async upsertAlarmInbox(userId: string, title: string, message: string, taskId: string) {
+        if (!this.firestore) return;
+        try {
+            await this.firestore.collection('notifications').doc(`task-alarm-${userId}`).set({
+                userId,
+                title,
+                message,
+                read: false,
+                type: 'TASK_ALARM',
+                taskId,
+                timestamp: admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
+        } catch (err) {
+            this.logger.warn(`Alarm inbox update failed: ${err?.message}`);
+        }
+    }
+
+    private async pushToDevices(
+        userId: string,
+        data: Record<string, string>,
+        options: { title?: string; body?: string; badge?: number; alertOnIos: boolean; ttlMs: number },
+    ) {
+        const rows = await this.fcmTokenRepo.find({ where: { userId } });
+        const android = rows.filter((row) => row.platform === 'android').map((row) => row.token);
+        const ios = rows.filter((row) => row.platform === 'ios').map((row) => row.token);
+        if (android.length) {
+            await this.multicast({
+                tokens: android,
+                data,
+                android: { priority: 'high', ttl: options.ttlMs, collapseKey: 'task-alarm' },
+            });
+        }
+        if (ios.length && options.alertOnIos) {
+            await this.multicast({
+                tokens: ios,
+                data,
+                notification: { title: options.title || 'Task reminder', body: options.body || '' },
+                apns: {
+                    headers: {
+                        'apns-priority': '10',
+                        'apns-collapse-id': 'task-alarm',
+                        'apns-push-type': 'alert',
+                    },
+                    payload: {
+                        aps: {
+                            sound: 'tone_alarm.wav',
+                            badge: options.badge || 1,
+                        },
+                    },
+                },
+            });
+        } else if (ios.length) {
+            await this.multicast({
+                tokens: ios,
+                data,
+                apns: {
+                    headers: {
+                        'apns-priority': '5',
+                        'apns-push-type': 'background',
+                        'apns-collapse-id': 'task-alarm',
+                    },
+                    payload: { aps: { contentAvailable: true } },
+                },
+            });
+        }
+    }
+
+    private async multicast(message: admin.messaging.MulticastMessage): Promise<void> {
+        if (!message.tokens?.length) return;
+        try {
+            const response = await messaging.sendEachForMulticast(message);
+            const dead: string[] = [];
+            response.responses.forEach((res, index) => {
+                if (res.success) return;
+                const code = res.error?.code || '';
+                if (
+                    code === 'messaging/registration-token-not-registered' ||
+                    code === 'messaging/invalid-registration-token'
+                ) {
+                    dead.push(message.tokens[index]);
+                }
+            });
+            if (dead.length) {
+                await this.fcmTokenRepo.delete({ token: In(dead) });
+                this.logger.warn(`[FCM] Removed ${dead.length} expired token(s).`);
+            }
+            this.logger.log(`[FCM] Success: ${response.successCount}, Failure: ${response.failureCount}`);
         } catch (error) {
             this.logger.error(`[FCM] Failed to send push notifications: ${error.message}`);
         }

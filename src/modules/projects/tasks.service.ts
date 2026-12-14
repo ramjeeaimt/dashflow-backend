@@ -15,6 +15,7 @@ import { Project } from './entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { EmployeeService } from '../employees/employee.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { TaskAlarmService } from '../scheduled-reminders/task-alarm.service';
 import { AbilityFactory, Action } from '../access-control/ability.factory';
 
 const PRIVILEGED_ROLES = new Set([
@@ -124,6 +125,7 @@ export class TasksService {
     private readonly employeeRepository: Repository<Employee>,
     private readonly employeeService: EmployeeService,
     private readonly notificationsService: NotificationsService,
+    private readonly taskAlarms: TaskAlarmService,
     private readonly abilityFactory: AbilityFactory,
   ) {}
 
@@ -339,12 +341,16 @@ export class TasksService {
       );
       this.notifyAssignee(saved, actor).catch(() => undefined);
     }
+    await this.syncAlarmFor([saved.assigneeId]);
 
     return this.getTaskDetail(saved.id, actor);
   }
 
   async updateTask(id: string, data: any, actor: TaskActor): Promise<any> {
     const task = await this.loadVisible(id, actor);
+    const previousAssigneeId = task.assigneeId;
+    const previousStatus = task.status;
+    const previousDeadline = task.deadline ? new Date(task.deadline).getTime() : null;
     data = data || {};
 
     // People who can see a task (assignee, project members) may move it along;
@@ -437,6 +443,12 @@ export class TasksService {
       }
     }
 
+    const deadlineChanged =
+      previousDeadline !== (saved.deadline ? new Date(saved.deadline).getTime() : null);
+    if (previousAssigneeId !== saved.assigneeId || previousStatus !== saved.status || deadlineChanged) {
+      await this.syncAlarmFor([previousAssigneeId, saved.assigneeId]);
+    }
+
     return this.getTaskDetail(id, actor);
   }
 
@@ -466,6 +478,8 @@ export class TasksService {
       ids.push(...frontier);
     }
 
+    const doomed = await this.taskRepository.find({ where: { id: In(ids) } });
+
     await this.taskRepository.manager.transaction(async (em) => {
       // Timer entries keep their hours; they just stop pointing at the task.
       await em.update(TimeEntry, { taskId: In(ids) }, { taskId: null as any });
@@ -478,6 +492,7 @@ export class TasksService {
     if (task.parentTaskId) {
       await this.log(task.parentTaskId, 'updated', actor, `removed subtask "${task.title}"`);
     }
+    await this.syncAlarmFor(doomed.map((row) => row.assigneeId));
 
     return { success: true };
   }
@@ -700,6 +715,21 @@ export class TasksService {
       relations: ['user'],
     });
     return emp?.user ? `${emp.user.firstName || ''} ${emp.user.lastName || ''}`.trim() : 'someone';
+  }
+
+  /** Current alarm for the signed-in user: active while any assigned task is due and not finished. */
+  getMyAlarm(userId: string) {
+    return this.taskAlarms.summary(userId);
+  }
+
+  private async syncAlarmFor(employeeIds: Array<string | null | undefined>): Promise<void> {
+    const ids = [...new Set(employeeIds.filter((id): id is string => !!id))];
+    if (!ids.length) return;
+    const employees = await this.employeeRepository.find({
+      where: { id: In(ids) },
+      select: ['id', 'userId'],
+    });
+    await this.taskAlarms.onTaskChanged(employees.map((emp) => emp.userId));
   }
 
   private async notifyAssignee(task: Task, actor: TaskActor, message?: string): Promise<void> {

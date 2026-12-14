@@ -70,6 +70,8 @@ import { EmployeeExit } from './modules/offboarding/employee-exit.entity';
 import { OffboardingModule } from './modules/offboarding/offboarding.module';
 import { CompanyDocument, DocumentAcknowledgement, DocumentBrand, DocumentDelivery } from './modules/documents/document.entities';
 import { DocumentsModule } from './modules/documents/documents.module';
+import { AssistantModule } from './modules/assistant/assistant.module';
+import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant.entities';
 
 @Module({
   imports: [
@@ -143,6 +145,8 @@ import { DocumentsModule } from './modules/documents/documents.module';
           DocumentDelivery,
           DocumentAcknowledgement,
           DocumentBrand,
+          AssistantUsage,
+          AssistantReminder,
           OvertimeRequest,
           ...HR_ENTITIES,
         ];
@@ -212,6 +216,7 @@ import { DocumentsModule } from './modules/documents/documents.module';
     EmailTemplatesModule,
     OffboardingModule,
     DocumentsModule,
+    AssistantModule,
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     ScheduledRemindersModule,

@@ -70,6 +70,13 @@ export class ProjectsController {
     return this.tasksService.createTask(data || {}, actor);
   }
 
+  @Get('tasks/alarm')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async taskAlarm(@Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.getMyAlarm(actor.userId);
+  }
+
   @Get('tasks/company')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
   async findAllTasksByCompany(@Request() req: any) {
