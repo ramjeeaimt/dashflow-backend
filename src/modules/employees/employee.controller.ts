@@ -209,7 +209,8 @@ export class EmployeeController {
     @Request() req: any,
   ) {
     const employee = await this.inMyCompany(id, req);
-    const to = (body?.to || employee.email || '').trim();
+    const fallbackEmail = (employee as any)?.user?.email || (employee as any)?.email || (employee as any)?.personalEmail || '';
+    const to = (body?.to || fallbackEmail).trim();
     const subject = (body?.subject || '').trim();
     const html = (body?.html || '').trim();
     if (!to) throw new ForbiddenException('Recipient email address is required.');
