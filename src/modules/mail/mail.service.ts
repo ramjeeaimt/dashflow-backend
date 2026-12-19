@@ -401,4 +401,13 @@ export class MailService {
     const customHtml = await this.getCustomHtml(undefined, data, defaultMsgHtml);
     await this.mailerService.sendMail({ to, subject: 'Employee Roles Updated', html: customHtml });
   }
+
+  /** Sends an approved custom HTML email (e.g. promotion / salary revision notice). */
+  async sendCustomEmail(data: { to: string; subject: string; html: string }) {
+    await this.mailerService.sendMail({
+      to: data.to,
+      subject: data.subject,
+      html: data.html,
+    });
+  }
 }

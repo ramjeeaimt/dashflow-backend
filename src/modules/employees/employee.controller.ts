@@ -14,6 +14,7 @@ import { Patch,
   NotFoundException,
 } from '@nestjs/common';
 import { EmployeeService } from './employee.service';
+import { MailService } from '../mail/mail.service';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Action } from '../access-control/ability.factory';
@@ -23,7 +24,10 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 @Controller('employees')
 @UseGuards(JwtAuthGuard, AbilitiesGuard)
 export class EmployeeController {
-  constructor(private readonly employeeService: EmployeeService) { }
+  constructor(
+    private readonly employeeService: EmployeeService,
+    private readonly mailService: MailService,
+  ) { }
 
   /** Can this user see every employee of their company (not just themself)? */
   private canViewAll(user: any) {
@@ -195,6 +199,23 @@ export class EmployeeController {
   async setStatus(@Param('id') id: string, @Body('status') status: string, @Request() req: any) {
     await this.inMyCompany(id, req);
     return this.employeeService.setStatus(id, status);
+  }
+
+  @Post(':id/send-revision-email')
+  @CheckAbilities({ action: Action.Update, subject: 'employee' })
+  async sendRevisionEmail(
+    @Param('id') id: string,
+    @Body() body: { to?: string; subject?: string; html?: string },
+    @Request() req: any,
+  ) {
+    const employee = await this.inMyCompany(id, req);
+    const to = (body?.to || employee.email || '').trim();
+    const subject = (body?.subject || '').trim();
+    const html = (body?.html || '').trim();
+    if (!to) throw new ForbiddenException('Recipient email address is required.');
+    if (!subject || !html) throw new ForbiddenException('Email subject and body are required.');
+    await this.mailService.sendCustomEmail({ to, subject, html });
+    return { success: true, to };
   }
 
   @Delete(':id')
