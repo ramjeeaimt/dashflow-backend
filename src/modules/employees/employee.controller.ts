@@ -58,6 +58,91 @@ export class EmployeeController {
     return this.employeeService.create(createEmployeeDto);
   }
 
+  @Post('invite')
+  @CheckAbilities({ action: Action.Create, subject: 'employee' })
+  async inviteMember(
+    @Body()
+    body: {
+      email: string;
+      firstName: string;
+      lastName?: string;
+      roleIds?: string[];
+      departmentId?: string;
+      designationId?: string;
+      customMessage?: string;
+    },
+    @Request() req: any,
+  ) {
+    const companyId = companyIdOf(req.user);
+    if (!companyId) throw new ForbiddenException('This account is not attached to a company.');
+    const email = (body?.email || '').trim().toLowerCase();
+    const firstName = (body?.firstName || '').trim();
+    const lastName = (body?.lastName || '').trim();
+    if (!email || !firstName) {
+      throw new ForbiddenException('Email and first name are required to send an invite.');
+    }
+
+    const tempPassword = `Dash@${Math.floor(100000 + Math.random() * 900000)}`;
+    const employeeCode = `INV-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const created = await this.employeeService.create({
+      email,
+      firstName,
+      lastName: lastName || '-',
+      password: tempPassword,
+      employeeCode,
+      companyId,
+      roleIds: Array.isArray(body?.roleIds) && body.roleIds.length > 0 ? body.roleIds : undefined,
+      departmentId: body?.departmentId || undefined,
+      designationId: body?.designationId || undefined,
+    } as any);
+
+    const inviterName =
+      [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || req.user?.email || 'Your Admin';
+    const companyName = req.user?.company?.name || 'DashFlow Workspace';
+    const loginUrl = 'https://dashflow-frontend.vercel.app/login';
+    const noteHtml = body?.customMessage?.trim()
+      ? `<p style="margin:12px 0;padding:12px;background:#f8fafc;border-left:3px solid #6366f1;color:#334155;font-size:13px;">${body.customMessage.trim()}</p>`
+      : '';
+
+    const html = `<div style="font-family:Inter,Arial,sans-serif;max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+  <div style="background:#0f172a;padding:20px 24px;color:#ffffff;">
+    <h2 style="margin:0;font-size:18px;font-weight:700;">You're invited to ${companyName}</h2>
+    <p style="margin:4px 0 0;font-size:13px;color:#94a3b8;">DashFlow Workspace Invitation</p>
+  </div>
+  <div style="padding:24px;color:#334155;font-size:14px;line-height:1.6;">
+    <p style="margin:0 0 12px;">Hi <strong>${firstName}</strong>,</p>
+    <p style="margin:0 0 14px;"><strong>${inviterName}</strong> has invited you to join <strong>${companyName}</strong> on DashFlow.</p>
+    ${noteHtml}
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;margin:16px 0;font-size:13px;">
+      <p style="margin:4px 0;"><strong>Login URL:</strong> <a href="${loginUrl}" style="color:#2563eb;">${loginUrl}</a></p>
+      <p style="margin:4px 0;"><strong>Email:</strong> ${email}</p>
+      <p style="margin:4px 0;"><strong>Temporary Password:</strong> <code style="background:#e2e8f0;padding:2px 6px;border-radius:4px;">${tempPassword}</code></p>
+    </div>
+    <p style="margin:14px 0 0;font-size:12px;color:#64748b;">Please log in and change your password from your profile settings.</p>
+  </div>
+</div>`;
+
+    let emailSent = true;
+    try {
+      await this.mailService.sendCustomEmail({
+        to: email,
+        subject: `Invitation to join ${companyName} on DashFlow`,
+        html,
+      });
+    } catch {
+      emailSent = false;
+    }
+
+    return {
+      success: true,
+      employee: created,
+      email,
+      tempPassword,
+      emailSent,
+    };
+  }
+
 
   @Post('sync-roles')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
