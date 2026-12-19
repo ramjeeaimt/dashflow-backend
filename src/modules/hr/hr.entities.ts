@@ -806,8 +806,78 @@ export class HelpdeskTicket extends EmployeeOwned {
   resolvedAt: Date | null;
 }
 
+@Entity('promotion_requests')
+@Index(['companyId', 'status'])
+export class PromotionRequest {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column('uuid')
+  @Index()
+  companyId: string;
+
+  @Column('uuid')
+  @Index()
+  employeeId: string;
+
+  @Column({ type: 'varchar', length: 200 })
+  employeeName: string;
+
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  employeeEmail: string | null;
+
+  @Column('uuid', { nullable: true })
+  requestedByUserId: string | null;
+
+  @Column({ type: 'varchar', length: 200 })
+  requestedByName: string;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  previousSalary: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  revisedSalary: string | null;
+
+  @Column('uuid', { nullable: true })
+  previousDesignationId: string | null;
+
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  previousDesignationName: string | null;
+
+  @Column('uuid', { nullable: true })
+  newDesignationId: string | null;
+
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  newDesignationName: string | null;
+
+  @Column({ type: 'varchar', length: 32, nullable: true })
+  effectiveDate: string | null;
+
+  @Column({ type: 'varchar', length: 24, default: 'pending' })
+  status: 'pending' | 'approved' | 'rejected';
+
+  @Column('uuid', { nullable: true })
+  reviewedByUserId: string | null;
+
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  reviewedByName: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  reviewedAt: Date | null;
+
+  @Column({ type: 'text', nullable: true })
+  reviewNote: string | null;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+
 export const HR_ENTITIES = [
   HrSettings,
+  PromotionRequest,
   LeaveType,
   LeaveLedgerEntry,
   CompOffRequest,

@@ -1,4 +1,11 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { OnEvent } from '@nestjs/event-emitter';
 import { In, Not, Repository } from 'typeorm';
@@ -11,6 +18,7 @@ import {
   EmployeeHistory,
   EmployeeOnboarding,
   EmployeePrivateDetails,
+  PromotionRequest,
   SalaryStructure,
 } from './hr.entities';
 import { HrContext, dateOnly, employeeName, todayIst } from './hr.common';
@@ -57,6 +65,7 @@ export class PeopleService {
     @InjectRepository(SalaryStructure) private readonly structures: Repository<SalaryStructure>,
     @InjectRepository(Department) private readonly departments: Repository<Department>,
     @InjectRepository(Designation) private readonly designations: Repository<Designation>,
+    @InjectRepository(PromotionRequest) private readonly promotions: Repository<PromotionRequest>,
   ) {}
 
   // ── Private details ─────────────────────────────────────────────────────
@@ -241,6 +250,96 @@ export class PeopleService {
     };
     await this.ctx.notifyEmployee(emp, labels[dto.type], `Effective ${row.effectiveDate}. See My HR Profile for details.`, { type: 'CAREER_EVENT', id: row.id });
     return row;
+  }
+
+  // ── Promotion & Salary Revision Approval Queue ─────────────────────────
+
+  async listPromotionRequests(user: any, employeeId?: string, status?: string) {
+    const companyId = this.ctx.companyId(user);
+    const where: any = { companyId };
+    if (employeeId) where.employeeId = employeeId;
+    if (status) where.status = status;
+    return this.promotions.find({ where, order: { createdAt: 'DESC' } });
+  }
+
+  async submitPromotionRequest(
+    user: any,
+    body: { employeeId: string; revisedSalary?: string; newDesignationId?: string; effectiveDate?: string },
+  ) {
+    this.ctx.assertHr(user);
+    const emp = await this.ctx.employee(user, body.employeeId);
+    if (!body.revisedSalary && !body.newDesignationId) {
+      throw new BadRequestException('Please provide a revised salary or new designation.');
+    }
+    let newDesig: Designation | null = null;
+    if (body.newDesignationId) {
+      newDesig = await this.designations.findOne({ where: { id: body.newDesignationId } });
+      if (!newDesig) throw new NotFoundException('Designation not found');
+    }
+    const row = await this.promotions.save(
+      this.promotions.create({
+        companyId: emp.companyId,
+        employeeId: emp.id,
+        employeeName: employeeName(emp),
+        employeeEmail: emp.user?.email || null,
+        requestedByUserId: user?.id || null,
+        requestedByName: this.ctx.actorName(user),
+        previousSalary: emp.salary || null,
+        revisedSalary: body.revisedSalary ? String(body.revisedSalary) : emp.salary || null,
+        previousDesignationId: emp.designationId || null,
+        previousDesignationName: emp.designation?.name || null,
+        newDesignationId: newDesig?.id || emp.designationId || null,
+        newDesignationName: newDesig?.name || emp.designation?.name || null,
+        effectiveDate: body.effectiveDate || todayIst(),
+        status: 'pending',
+      }),
+    );
+    return row;
+  }
+
+  async approvePromotionRequest(user: any, requestId: string, reviewNote?: string) {
+    if (!this.ctx.isCeoOrFounder(user)) {
+      throw new ForbiddenException('Only CEO or Founder can approve promotions and salary revisions.');
+    }
+    const companyId = this.ctx.companyId(user);
+    const reqRow = await this.promotions.findOne({ where: { id: requestId, companyId } });
+    if (!reqRow) throw new NotFoundException('Promotion request not found');
+    if (reqRow.status !== 'pending') {
+      throw new BadRequestException(`Request is already ${reqRow.status}`);
+    }
+    const emp = await this.ctx.employee(user, reqRow.employeeId);
+    if (reqRow.newDesignationId) {
+      emp.designationId = reqRow.newDesignationId;
+    }
+    if (reqRow.revisedSalary) {
+      emp.salary = String(reqRow.revisedSalary);
+    }
+    await this.ctx.employees.save(emp);
+    reqRow.status = 'approved';
+    reqRow.reviewedByUserId = user?.id || null;
+    reqRow.reviewedByName = this.ctx.actorName(user);
+    reqRow.reviewedAt = new Date();
+    reqRow.reviewNote = reviewNote || null;
+    await this.promotions.save(reqRow);
+    return { request: reqRow, employee: emp };
+  }
+
+  async rejectPromotionRequest(user: any, requestId: string, reviewNote?: string) {
+    if (!this.ctx.isCeoOrFounder(user)) {
+      throw new ForbiddenException('Only CEO or Founder can reject promotions and salary revisions.');
+    }
+    const companyId = this.ctx.companyId(user);
+    const reqRow = await this.promotions.findOne({ where: { id: requestId, companyId } });
+    if (!reqRow) throw new NotFoundException('Promotion request not found');
+    if (reqRow.status !== 'pending') {
+      throw new BadRequestException(`Request is already ${reqRow.status}`);
+    }
+    reqRow.status = 'rejected';
+    reqRow.reviewedByUserId = user?.id || null;
+    reqRow.reviewedByName = this.ctx.actorName(user);
+    reqRow.reviewedAt = new Date();
+    reqRow.reviewNote = reviewNote || null;
+    return this.promotions.save(reqRow);
   }
 
   // ── Onboarding ──────────────────────────────────────────────────────────

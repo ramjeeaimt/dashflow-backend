@@ -55,7 +55,13 @@ export class HrController {
   async whoAmI(@Request() req: any) {
     const me = await this.ctx.me(req.user);
     const reports = me ? await this.ctx.directReportIds(me.id) : [];
-    return { employeeId: me?.id || null, isHr: this.ctx.isHr(req.user), isManager: reports.length > 0, directReports: reports.length };
+    return {
+      employeeId: me?.id || null,
+      isHr: this.ctx.isHr(req.user),
+      isCeoOrFounder: this.ctx.isCeoOrFounder(req.user),
+      isManager: reports.length > 0,
+      directReports: reports.length,
+    };
   }
 
   @Get('settings')
@@ -240,4 +246,26 @@ export class HrController {
   // ── Reports ─────────────────────────────────────────────────────────────
 
   @Get('reports/summary') summary(@Request() r: any, @Query('from') f?: string, @Query('to') t?: string) { return this.reports.summary(r.user, f, t); }
+
+  // ── Promotion & Salary Revision Approvals ───────────────────────────────
+
+  @Get('promotions')
+  listPromotions(@Request() r: any, @Query('employeeId') employeeId?: string, @Query('status') status?: string) {
+    return this.people.listPromotionRequests(r.user, employeeId, status);
+  }
+
+  @Post('promotions')
+  submitPromotion(@Request() r: any, @Body() body: { employeeId: string; revisedSalary?: string; newDesignationId?: string; effectiveDate?: string }) {
+    return this.people.submitPromotionRequest(r.user, body);
+  }
+
+  @Post('promotions/:id/approve')
+  approvePromotion(@Request() r: any, @Param('id', Id) id: string, @Body('reviewNote') reviewNote?: string) {
+    return this.people.approvePromotionRequest(r.user, id, reviewNote);
+  }
+
+  @Post('promotions/:id/reject')
+  rejectPromotion(@Request() r: any, @Param('id', Id) id: string, @Body('reviewNote') reviewNote?: string) {
+    return this.people.rejectPromotionRequest(r.user, id, reviewNote);
+  }
 }

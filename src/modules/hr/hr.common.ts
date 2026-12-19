@@ -51,6 +51,8 @@ export const DEFAULT_HR_SETTINGS = {
   reimburseClaimsInPayroll: true,
   /** Payroll recovers loan instalments. */
   recoverLoansInPayroll: true,
+  /** Promotions & salary revisions require CEO / Founder approval before applying & emailing. */
+  promotionRequiresApproval: true,
 };
 export type HrSettingsShape = typeof DEFAULT_HR_SETTINGS;
 
@@ -119,6 +121,14 @@ export class HrContext {
 
   isSuperAdmin(user: any) {
     return SUPER_ADMIN_EMAILS.includes(String(user?.email || '').toLowerCase());
+  }
+
+  /** CEO, Founder, or Super Admin — authorized to approve promotions & salary revisions. */
+  isCeoOrFounder(user: any) {
+    if (this.isSuperAdmin(user)) return true;
+    return (user?.roles || []).some((r: any) =>
+      ['ceo', 'founder', 'ceo & founder'].includes(String(r?.name || '').toLowerCase()),
+    );
   }
 
   /** HR admins are the people allowed to edit employees. */
