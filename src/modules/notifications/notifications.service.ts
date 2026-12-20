@@ -289,6 +289,46 @@ export class NotificationsService implements OnModuleInit {
         }
     }
 
+    /**
+     * Chat message push: no inbox row and no email. Android gets a normal
+     * high-priority notification; iOS a standard alert with the default sound.
+     */
+    async sendChatPush(
+        userIds: string[],
+        title: string,
+        body: string,
+        data: Record<string, string>,
+    ): Promise<void> {
+        if (!userIds.length) return;
+        const rows = await this.fcmTokenRepo.find({ where: { userId: In(userIds) } });
+        const payload: Record<string, string> = { ...data, title, body };
+        const android = rows.filter((row) => row.platform === 'android').map((row) => row.token);
+        const others = rows.filter((row) => row.platform !== 'android').map((row) => row.token);
+        if (android.length) {
+            await this.multicast({
+                tokens: android,
+                data: payload,
+                notification: { title, body },
+                android: {
+                    priority: 'high',
+                    ttl: 24 * 60 * 60 * 1000,
+                    notification: { channelId: 'dashflow_alerts', tag: `chat-${data.projectId || ''}` },
+                },
+            });
+        }
+        if (others.length) {
+            await this.multicast({
+                tokens: others,
+                data: payload,
+                notification: { title, body },
+                apns: {
+                    headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+                    payload: { aps: { sound: 'default', threadId: `chat-${data.projectId || ''}` } },
+                },
+            });
+        }
+    }
+
     private async pushToDevices(
         userId: string,
         data: Record<string, string>,
@@ -518,7 +558,21 @@ export class NotificationsService implements OnModuleInit {
         // 2. Real-time Firestore Sync (Powers the dynamic 
         await this.sendToFirestore(userIds, dto.title, dto.message, dto.metadata);
 
-        // 3. Nodemailer Email Alerts
+        // 3. Instant Socket.io Toast
+        userIds.forEach(id => {
+            this.gateway.sendNotificationToUser(id, {
+                title: dto.title,
+                message: dto.message,
+                ...dto.metadata
+            });
+        });
+
+        // 4. Send FCM Push Notification immediately (never block on SMTP email)
+        if (dto.type === 'push' || dto.type === 'both' || dto.type === 'realtime') {
+            await this.sendPushNotifications(userIds, dto.title, dto.message, dto.metadata);
+        }
+
+        // 5. Nodemailer Email Alerts
         if (dto.type === 'email' || dto.type === 'both') {
             this.logger.log(`Attempting to send emails to: ${emails.join(', ')}`);
             try {
@@ -531,22 +585,8 @@ export class NotificationsService implements OnModuleInit {
             } catch (err) {
                 notification.status = 'failed';
                 await this.notificationRepo.save(notification);
-                throw err;
+                this.logger.error(`Email send failed (push already sent): ${err?.message || err}`);
             }
-        }
-
-        // 4. Instant Socket.io Toast (Optional background feedback)
-        userIds.forEach(id => {
-            this.gateway.sendNotificationToUser(id, {
-                title: dto.title,
-                message: dto.message,
-                ...dto.metadata
-            });
-        });
-
-        // 5. Send FCM Push Notification
-        if (dto.type === 'push' || dto.type === 'both' || dto.type === 'realtime') {
-            await this.sendPushNotifications(userIds, dto.title, dto.message, dto.metadata);
         }
 
         return notification;
