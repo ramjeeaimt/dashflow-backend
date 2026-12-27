@@ -25,7 +25,7 @@ export class DashboardService {
   async getMetrics(companyId: string, userId?: string) {
     if (!companyId) {
       console.warn('[DashboardService] getMetrics called without companyId');
-      return { totalEmployees: 0, presentToday: 0, tasksCompleted: 0, avgProductivity: 0 };
+      return { totalEmployees: 0, presentToday: 0, tasksCompleted: 0, avgProductivity: 0, activeProjects: 0 };
     }
 
     console.log(`[DashboardService] Fetching metrics for company: ${companyId}, user: ${userId || 'all'}`);
@@ -33,7 +33,7 @@ export class DashboardService {
     // Use IST today string to match attendance date logic
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     
-    const [totalEmployees, activeEmployees, formerEmployees, attendanceToday, tasks] = await Promise.all([
+    const [totalEmployees, activeEmployees, formerEmployees, attendanceToday, tasks, projects] = await Promise.all([
         // COUNT instead of hydrating every employee row — only the total is used
         this.employeeService.countByCompany(companyId),
         this.employeeService.countActiveByCompany(companyId),
@@ -45,7 +45,14 @@ export class DashboardService {
             endDate: today,
         }),
         this.projectsService.findAllTasksByCompany(companyId),
+        this.projectsService.findAllProjects(companyId),
     ]);
+
+    const activeProjects = projects.filter(
+      (p: any) =>
+        String(p?.status || '').toLowerCase() === 'active' &&
+        String(p?.phase || '').toLowerCase() !== 'completed',
+    ).length;
 
     let displayTasks = tasks;
     if (userId) {
@@ -81,7 +88,8 @@ export class DashboardService {
       attendanceBreakdown,
       userStatus: userAttendance ? (userAttendance as any).status : 'absent',
       tasksCompleted: completedTasks,
-      avgProductivity: productivityScore, 
+      avgProductivity: productivityScore,
+      activeProjects,
     };
   }
 
