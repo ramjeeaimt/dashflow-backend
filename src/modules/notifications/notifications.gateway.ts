@@ -41,6 +41,29 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
         this.server?.to(`user_${userId}`).emit(event, data);
     }
 
+    @SubscribeMessage('join_channel')
+    handleJoinChannel(client: Socket, channelId: string) {
+        if (channelId) client.join(`channel_${channelId}`);
+        return { status: 'ok' };
+    }
+
+    @SubscribeMessage('leave_channel')
+    handleLeaveChannel(client: Socket, channelId: string) {
+        if (channelId) client.leave(`channel_${channelId}`);
+        return { status: 'ok' };
+    }
+
+    @SubscribeMessage('team_chat_typing')
+    handleTyping(client: Socket, payload: { channelId: string; userName: string; userId: string }) {
+        if (payload?.channelId) {
+            client.to(`channel_${payload.channelId}`).emit('team_chat:typing', payload);
+        }
+    }
+
+    sendToChannel(channelId: string, event: string, data: any) {
+        this.server?.to(`channel_${channelId}`).emit(event, data);
+    }
+
     broadcastNotification(data: any) {
         this.server.emit('notification', data);
     }

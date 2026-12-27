@@ -77,6 +77,8 @@ import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant
 import { BiometricCredential } from './modules/auth/biometric-credential.entity';
 import { ConnectorToken } from './modules/connectors/connector-token.entity';
 import { ConnectorPolicy, ConnectorAuditLog } from './modules/connectors/connector-extras.entity';
+import { ChatChannel, ChatChannelMember, ChatMessage } from './modules/team-chat/team-chat.entities';
+import { TeamChatModule } from './modules/team-chat/team-chat.module';
 import { ConnectorsModule } from './modules/connectors/connectors.module';
 
 @Module({
@@ -159,6 +161,9 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
           ConnectorToken,
           ConnectorPolicy,
           ConnectorAuditLog,
+          ChatChannel,
+          ChatChannelMember,
+          ChatMessage,
           ...HR_ENTITIES,
         ];
         if (dbUrl) {
@@ -230,6 +235,7 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
     DocumentsModule,
     AssistantModule,
     ConnectorsModule,
+    TeamChatModule,
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     ScheduledRemindersModule,
