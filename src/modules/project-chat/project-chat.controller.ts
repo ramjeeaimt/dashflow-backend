@@ -1,0 +1,73 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Post,
+  Query,
+  Request,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Express } from 'express';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { AbilitiesGuard } from '../access-control/abilities.guard';
+import { CheckAbilities } from '../access-control/abilities.decorator';
+import { Action } from '../access-control/ability.factory';
+import { ProjectChatService } from './project-chat.service';
+
+/**
+ * Project team chat. Uses the `task` read ability (every employee has it);
+ * the service then limits each person to the projects they are on.
+ */
+@Controller('chat')
+@UseGuards(JwtAuthGuard, AbilitiesGuard)
+export class ProjectChatController {
+  constructor(private readonly chat: ProjectChatService) {}
+
+  @Get('projects')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async myProjects(@Request() req: any) {
+    return this.chat.myProjects(await this.chat.actor(req.user));
+  }
+
+  @Get('projects/:projectId')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async project(@Param('projectId') projectId: string, @Request() req: any) {
+    return this.chat.projectInfo(projectId, await this.chat.actor(req.user));
+  }
+
+  @Get('projects/:projectId/messages')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async list(
+    @Param('projectId') projectId: string,
+    @Query('before') before: string,
+    @Query('limit') limit: string,
+    @Request() req: any,
+  ) {
+    return this.chat.list(projectId, await this.chat.actor(req.user), before, Number(limit) || 40);
+  }
+
+  @Post('projects/:projectId/messages')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async send(@Param('projectId') projectId: string, @Body() body: any, @Request() req: any) {
+    return this.chat.send(projectId, await this.chat.actor(req.user), body);
+  }
+
+  @Delete('messages/:id')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async remove(@Param('id') id: string, @Request() req: any) {
+    return this.chat.remove(id, await this.chat.actor(req.user));
+  }
+
+  /** Any file: photo, video, audio, PDF, document. Up to 50 MB. */
+  @Post('upload')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 50 * 1024 * 1024 } }))
+  async upload(@UploadedFile() file: Express.Multer.File) {
+    return this.chat.upload(file);
+  }
+}

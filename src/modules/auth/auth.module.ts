@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
 import { JwtModule } from '@nestjs/jwt';
+import { BiometricCredential } from './biometric-credential.entity';
 import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
@@ -23,6 +25,7 @@ import { ForgotPasswordModule } from './forgot-password/forgot-password.module';
     AccessControlModule,
     DesignationModule,
     EmployeeModule,
+    TypeOrmModule.forFeature([BiometricCredential]),
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],

@@ -41,6 +41,8 @@ import { AuditLog } from './modules/audit-logs/audit-log.entity';
 import { TimeEntry } from './modules/time-tracking/time-entry.entity';
 import { MailModule } from './modules/mail/mail.module';
 import { ProjectsModule } from './modules/projects/projects.module';
+import { ProjectChatModule } from './modules/project-chat/project-chat.module';
+import { ProjectMessage } from './modules/project-chat/project-message.entity';
 import { FinanceModule } from './modules/finance/finance.module';
 import { AuditLogModule } from './modules/audit-logs/audit-log.module';
 import { TimeTrackingModule } from './modules/time-tracking/time-tracking.module';
@@ -72,6 +74,9 @@ import { CompanyDocument, DocumentAcknowledgement, DocumentBrand, DocumentDelive
 import { DocumentsModule } from './modules/documents/documents.module';
 import { AssistantModule } from './modules/assistant/assistant.module';
 import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant.entities';
+import { BiometricCredential } from './modules/auth/biometric-credential.entity';
+import { ConnectorToken } from './modules/connectors/connector-token.entity';
+import { ConnectorsModule } from './modules/connectors/connectors.module';
 
 @Module({
   imports: [
@@ -147,7 +152,10 @@ import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant
           DocumentBrand,
           AssistantUsage,
           AssistantReminder,
+          BiometricCredential,
           OvertimeRequest,
+          ProjectMessage,
+          ConnectorToken,
           ...HR_ENTITIES,
         ];
         if (dbUrl) {
@@ -201,6 +209,7 @@ import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant
     DesignationModule,
     MailModule,
     ProjectsModule,
+    ProjectChatModule,
     FinanceModule,
     AuditLogModule,
     TimeTrackingModule,
@@ -217,6 +226,7 @@ import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant
     OffboardingModule,
     DocumentsModule,
     AssistantModule,
+    ConnectorsModule,
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     ScheduledRemindersModule,

@@ -7,6 +7,8 @@ import { Role } from '../access-control/role.entity';
 import { Permission } from '../access-control/permission.entity';
 import { CreateUserDto } from './dto/create-user.dto';
 import * as bcrypt from 'bcryptjs';
+import { BiometricCredential } from '../auth/biometric-credential.entity';
+import { revokeBiometricsForUser } from '../auth/revoke-biometrics';
 
 @Injectable()
 export class UserService {
@@ -17,6 +19,8 @@ export class UserService {
     private roleRepository: Repository<Role>,
     @InjectRepository(Permission)
     private permissionRepository: Repository<Permission>,
+    @InjectRepository(BiometricCredential)
+    private biometricRepo: Repository<BiometricCredential>,
   ) { }
 
   // CREATE USER
@@ -65,7 +69,9 @@ export class UserService {
     if (!user) throw new Error('User not found');
 
     Object.assign(user, data);
-    return this.userRepository.save(user);
+    const saved = await this.userRepository.save(user);
+    if (data.password) await revokeBiometricsForUser(this.biometricRepo, id);
+    return saved;
   }
 
   // SAVE USER (for employee.service calls)

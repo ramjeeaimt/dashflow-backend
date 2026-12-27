@@ -1,11 +1,18 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, UnauthorizedException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { randomBytes } from 'crypto';
+import * as bcrypt from 'bcryptjs';
 import { JwtService } from '@nestjs/jwt';
+import { BiometricCredential } from './biometric-credential.entity';
+import { BiometricLoginDto, RegisterBiometricDto } from './dto/biometric.dto';
+import { revokeBiometricsForUser } from './revoke-biometrics';
 import { CompanyService } from '../companies/company.service';
 import { UserService } from '../users/user.service';
 import { AccessControlService } from '../access-control/access-control.service';
 import { DesignationService } from '../designations/designation.service';
 import { EmployeeService } from '../employees/employee.service';
-import * as bcrypt from 'bcryptjs';
+import { isPlatformAdmin } from '../../common/platform';
 
 @Injectable()
 export class AuthService {
@@ -16,6 +23,8 @@ export class AuthService {
     private accessControlService: AccessControlService,
     private designationService: DesignationService,
     private employeeService: EmployeeService,
+    @InjectRepository(BiometricCredential)
+    private biometricRepo: Repository<BiometricCredential>,
   ) { }
 
   // ... (validateUser, login, etc. stay same)
@@ -101,7 +110,106 @@ export class AuthService {
     const hashed = await bcrypt.hash(newPassword, 10);
     user.password = hashed;
     await this.userService.saveUser(user);
+    // A new password signs every phone out of biometric login.
+    await revokeBiometricsForUser(this.biometricRepo, userId);
     return { message: 'Password updated successfully' };
+  }
+
+  /** Record this phone's Face ID or fingerprint. The biometric itself stays on the phone. */
+  async registerBiometric(userId: string, dto: RegisterBiometricDto) {
+    const user = await this.userService.findById(userId);
+    if (!user || user.isActive === false) {
+      throw new UnauthorizedException('User not found');
+    }
+
+    const secret = randomBytes(32).toString('hex');
+    const secretHash = await bcrypt.hash(secret, 10);
+    let row = await this.biometricRepo.findOne({
+      where: { userId, deviceId: dto.deviceId },
+    });
+    if (!row) {
+      row = this.biometricRepo.create({ userId, deviceId: dto.deviceId });
+    }
+    row.biometricType = dto.biometricType;
+    row.platform = dto.platform;
+    row.secretHash = secretHash;
+    row.revokedAt = null;
+    row.lastUsedAt = null;
+    const saved = await this.biometricRepo.save(row);
+    return {
+      credentialId: saved.id,
+      secret,
+      biometricType: saved.biometricType,
+      platform: saved.platform,
+    };
+  }
+
+  async listBiometrics(userId: string) {
+    const rows = await this.biometricRepo.find({
+      where: { userId },
+      order: { updatedAt: 'DESC' },
+    });
+    return rows
+      .filter((row) => !row.revokedAt)
+      .map((row) => ({
+        credentialId: row.id,
+        deviceId: row.deviceId,
+        biometricType: row.biometricType,
+        platform: row.platform,
+        lastUsedAt: row.lastUsedAt,
+        enrolledAt: row.createdAt,
+      }));
+  }
+
+  async revokeBiometric(userId: string, deviceId?: string) {
+    const query = this.biometricRepo
+      .createQueryBuilder()
+      .update(BiometricCredential)
+      .set({ revokedAt: new Date() })
+      .where('"userId" = :userId', { userId })
+      .andWhere('"revokedAt" IS NULL');
+    if (deviceId) query.andWhere('"deviceId" = :deviceId', { deviceId });
+    await query.execute();
+    return { message: 'Biometric login turned off' };
+  }
+
+  async loginWithBiometric(dto: BiometricLoginDto) {
+    const row = await this.biometricRepo.findOne({ where: { id: dto.credentialId } });
+    if (!row || row.revokedAt) {
+      throw new UnauthorizedException('Biometric login is not set up on this phone.');
+    }
+    const matches = await bcrypt.compare(dto.secret, row.secretHash);
+    if (!matches) {
+      throw new UnauthorizedException('Biometric login failed. Use your password.');
+    }
+
+    const user = await this.userService.findById(row.userId);
+    if (!user) throw new UnauthorizedException('User not found');
+    if (user.isActive === false) {
+      throw new UnauthorizedException('Your account has been deactivated. Please contact your HR team.');
+    }
+    if (
+      !isPlatformAdmin(user) &&
+      (user.company?.status === 'blocked' || user.company?.isDeleted)
+    ) {
+      throw new UnauthorizedException(
+        'This workspace has been suspended. Please contact support.',
+      );
+    }
+
+    const isSuperAdmin =
+      user.email === 'admin@difmo.com' ||
+      user.roles?.some((r) => r.name?.toUpperCase() === 'SUPER ADMIN');
+    const isCompanyAdmin =
+      user.roles?.some((r) => r.name?.toUpperCase() === 'ADMIN') ||
+      user.email === 'pritam@difmo.com';
+    let loginRole = 'employee';
+    if (isSuperAdmin) loginRole = 'superadmin';
+    else if (isCompanyAdmin) loginRole = 'admin';
+
+    row.lastUsedAt = new Date();
+    await this.biometricRepo.save(row);
+    return this.login({ ...user, loginRole });
   }
 
   private flattenPermissions(user: any) {

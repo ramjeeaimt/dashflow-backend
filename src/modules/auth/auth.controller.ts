@@ -12,6 +12,11 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { ChangePasswordDto } from './dto/change-password.dto';
+import {
+  BiometricLoginDto,
+  RegisterBiometricDto,
+  RevokeBiometricDto,
+} from './dto/biometric.dto';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { UserService } from '../users/user.service';
@@ -174,5 +179,30 @@ export class AuthController {
   @Patch('change-password')
   async changePassword(@Request() req, @Body() dto: ChangePasswordDto) {
     return this.authService.changeOwnPassword(req.user.id, dto.newPassword);
+  }
+
+  /** Record Face ID or a fingerprint for this phone. The biometric stays on the device. */
+  @UseGuards(JwtAuthGuard)
+  @Post('biometric/register')
+  async registerBiometric(@Request() req, @Body() dto: RegisterBiometricDto) {
+    return this.authService.registerBiometric(req.user.id, dto);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get('biometric')
+  async listBiometrics(@Request() req) {
+    return this.authService.listBiometrics(req.user.id);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('biometric/revoke')
+  async revokeBiometric(@Request() req, @Body() dto: RevokeBiometricDto) {
+    return this.authService.revokeBiometric(req.user.id, dto?.deviceId);
+  }
+
+  /** Sign in with the secret this phone saved after Face ID or a fingerprint. */
+  @Post('biometric/login')
+  async loginWithBiometric(@Body() dto: BiometricLoginDto) {
+    return this.authService.loginWithBiometric(dto);
   }
 }

@@ -36,6 +36,11 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
     sendNotificationToUser(userId: string, data: any) {
         this.server?.to(`user_${userId}`).emit('notification', data);
     }
+    /** Any named event to one user's devices (e.g. `chat_message`). */
+    sendToUser(userId: string, event: string, data: any) {
+        this.server?.to(`user_${userId}`).emit(event, data);
+    }
+
     broadcastNotification(data: any) {
         this.server.emit('notification', data);
     }

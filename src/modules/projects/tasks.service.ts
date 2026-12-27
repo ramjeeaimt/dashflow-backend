@@ -58,7 +58,13 @@ const STATUS_ALIASES: Record<string, string> = {
 
 export function normalizeTaskStatus(value: any): string | null {
   if (value == null || value === '') return null;
-  return STATUS_ALIASES[String(value).trim().toLowerCase()] ?? null;
+  const raw = String(value).trim().toLowerCase();
+  if (STATUS_ALIASES[raw]) return STATUS_ALIASES[raw];
+  const slug = raw
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return slug || null;
 }
 
 const PRIORITIES = ['low', 'medium', 'high', 'urgent'];

@@ -4,6 +4,8 @@ import { Repository } from 'typeorm';
 import { User } from '../../users/user.entity';
 import { MailService } from '../../mail/mail.service';
 import { SendOtpDto, ResetPasswordDto } from './dto/forgot-password.dto';
+import { BiometricCredential } from '../biometric-credential.entity';
+import { revokeBiometricsForUser } from '../revoke-biometrics';
 import * as crypto from 'crypto';
 import * as bcrypt from 'bcryptjs';
 
@@ -12,6 +14,8 @@ export class ForgotPasswordService {
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
+    @InjectRepository(BiometricCredential)
+    private readonly biometricRepo: Repository<BiometricCredential>,
     private readonly mailService: MailService,
   ) {}
 
@@ -73,6 +77,7 @@ export class ForgotPasswordService {
     user.resetPasswordOtpExpires = null as any;
 
     await this.userRepository.save(user);
+    await revokeBiometricsForUser(this.biometricRepo, user.id);
 
     return { message: 'Password has been successfully reset.' };
   }

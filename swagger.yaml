@@ -35,6 +35,33 @@ paths:
       responses:
         "201":
           description: ""
+  /api/auth/check-email:
+    post:
+      operationId: AuthController_checkEmail
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/auth/register/account:
+    post:
+      operationId: AuthController_registerAccount
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/auth/register/company:
+    post:
+      operationId: AuthController_registerCompany
+      parameters: []
+      responses:
+        "201":
+          description: ""
+    patch:
+      operationId: AuthController_updateRegistrationCompany
+      parameters: []
+      responses:
+        "200":
+          description: ""
   /api/auth/switch-company:
     post:
       operationId: AuthController_switchCompany
@@ -75,6 +102,52 @@ paths:
       responses:
         "200":
           description: ""
+  /api/auth/biometric/register:
+    post:
+      operationId: AuthController_registerBiometric
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterBiometricDto"
+      responses:
+        "201":
+          description: ""
+  /api/auth/biometric:
+    get:
+      operationId: AuthController_listBiometrics
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/auth/biometric/revoke:
+    post:
+      operationId: AuthController_revokeBiometric
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeBiometricDto"
+      responses:
+        "201":
+          description: ""
+  /api/auth/biometric/login:
+    post:
+      operationId: AuthController_loginWithBiometric
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BiometricLoginDto"
+      responses:
+        "201":
+          description: ""
   /api/system-company:
     post:
       operationId: CompanyController_create
@@ -94,44 +167,9 @@ paths:
       responses:
         "200":
           description: ""
-  /api/system-company/id/{id}:
-    get:
-      operationId: CompanyController_findById
-      parameters:
-        - name: id
-          required: true
-          in: path
-          schema:
-            type: string
-      responses:
-        "200":
-          description: ""
-  /api/system-company/{email}:
-    get:
-      operationId: CompanyController_findOne
-      parameters:
-        - name: email
-          required: true
-          in: path
-          schema:
-            type: string
-      responses:
-        "200":
-          description: ""
-  /api/system-company/{id}:
+  /api/system-company/{id}/subscription:
     patch:
-      operationId: CompanyController_update
-      parameters:
-        - name: id
-          required: true
-          in: path
-          schema:
-            type: string
-      responses:
-        "200":
-          description: ""
-    delete:
-      operationId: CompanyController_remove
+      operationId: CompanyController_updateSubscription
       parameters:
         - name: id
           required: true
@@ -165,29 +203,226 @@ paths:
       responses:
         "200":
           description: ""
-  /api/auth/forgot-password/send-otp:
-    post:
-      operationId: ForgotPasswordController_sendOtp
-      parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/SendOtpDto"
+  /api/system-company/{id}/restore:
+    patch:
+      operationId: CompanyController_restore
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
       responses:
         "200":
           description: ""
-  /api/auth/forgot-password/reset:
-    post:
-      operationId: ForgotPasswordController_resetPassword
+  /api/system-company/{id}:
+    delete:
+      operationId: CompanyController_remove
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    patch:
+      operationId: CompanyController_update
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/system-company/me/subscription:
+    get:
+      operationId: CompanyController_mySubscription
       parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/ResetPasswordDto"
+      responses:
+        "200":
+          description: ""
+  /api/system-company/me/subscription/request:
+    post:
+      operationId: CompanyController_requestPackage
+      parameters: []
+      responses:
+        "201":
+          description: ""
+    delete:
+      operationId: CompanyController_cancelRequest
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/system-company/id/{id}/holidays:
+    get:
+      operationId: CompanyController_getHolidaysById
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/system-company/{id}/holidays:
+    get:
+      operationId: CompanyController_getHolidays
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: CompanyController_addHoliday
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+    put:
+      operationId: CompanyController_setHolidays
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/system-company/{id}/holidays/{holidayId}:
+    patch:
+      operationId: CompanyController_updateHoliday
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: holidayId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: CompanyController_deleteHoliday
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: holidayId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/system-company/id/{id}:
+    get:
+      operationId: CompanyController_findById
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/system-company/{email}:
+    get:
+      operationId: CompanyController_findOne
+      parameters:
+        - name: email
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/notifications/fcm-token:
+    post:
+      operationId: NotificationsController_saveFcmToken
+      parameters: []
+      responses:
+        "201":
+          description: ""
+    delete:
+      operationId: NotificationsController_removeFcmToken
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/notifications/send:
+    post:
+      operationId: NotificationsController_send
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/notifications/history:
+    get:
+      operationId: NotificationsController_getHistory
+      parameters:
+        - name: companyId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/notifications/mine:
+    get:
+      operationId: NotificationsController_getMyNotifications
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/notifications/stats:
+    get:
+      operationId: NotificationsController_getStats
+      parameters:
+        - name: companyId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/notifications/mark-read:
+    post:
+      operationId: NotificationsController_markRead
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/notifications/clear:
+    delete:
+      operationId: NotificationsController_clearAll
+      parameters: []
       responses:
         "200":
           description: ""
@@ -263,6 +498,32 @@ paths:
       responses:
         "201":
           description: ""
+  /api/auth/forgot-password/send-otp:
+    post:
+      operationId: ForgotPasswordController_sendOtp
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendOtpDto"
+      responses:
+        "200":
+          description: ""
+  /api/auth/forgot-password/reset:
+    post:
+      operationId: ForgotPasswordController_resetPassword
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordDto"
+      responses:
+        "200":
+          description: ""
   /api/designations:
     post:
       operationId: DesignationController_create
@@ -333,6 +594,13 @@ paths:
       parameters: []
       responses:
         "200":
+          description: ""
+  /api/employees/invite:
+    post:
+      operationId: EmployeeController_inviteMember
+      parameters: []
+      responses:
+        "201":
           description: ""
   /api/employees/sync-roles:
     post:
@@ -436,31 +704,86 @@ paths:
       responses:
         "200":
           description: ""
-  /api/notifications/fcm-token:
+  /api/employees/{id}/send-revision-email:
     post:
-      operationId: NotificationsController_saveFcmToken
-      parameters: []
+      operationId: EmployeeController_sendRevisionEmail
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
       responses:
         "201":
           description: ""
-    delete:
-      operationId: NotificationsController_removeFcmToken
+  /api/hr/me:
+    get:
+      operationId: HrController_whoAmI
       parameters: []
       responses:
         "200":
           description: ""
-  /api/notifications/send:
-    post:
-      operationId: NotificationsController_send
+  /api/hr/settings:
+    get:
+      operationId: HrController_settings
       parameters: []
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: HrController_saveSettings
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SettingsDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/leave/types:
+    get:
+      operationId: HrController_leaveTypes
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createLeaveType
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaveTypeDto"
       responses:
         "201":
           description: ""
-  /api/notifications/history:
-    get:
-      operationId: NotificationsController_getHistory
+  /api/hr/leave/types/{id}:
+    patch:
+      operationId: HrController_updateLeaveType
       parameters:
-        - name: companyId
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaveTypeDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/leave/balances/me:
+    get:
+      operationId: HrController_myBalances
+      parameters:
+        - name: year
           required: true
           in: query
           schema:
@@ -468,18 +791,11 @@ paths:
       responses:
         "200":
           description: ""
-  /api/notifications/mine:
+  /api/hr/leave/balances:
     get:
-      operationId: NotificationsController_getMyNotifications
-      parameters: []
-      responses:
-        "200":
-          description: ""
-  /api/notifications/stats:
-    get:
-      operationId: NotificationsController_getStats
+      operationId: HrController_allBalances
       parameters:
-        - name: companyId
+        - name: year
           required: true
           in: query
           schema:
@@ -487,19 +803,1624 @@ paths:
       responses:
         "200":
           description: ""
-  /api/notifications/mark-read:
+  /api/hr/leave/balances/{employeeId}:
+    get:
+      operationId: HrController_employeeBalances
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/leave/ledger/{employeeId}:
+    get:
+      operationId: HrController_ledger
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/leave/adjust:
     post:
-      operationId: NotificationsController_markRead
+      operationId: HrController_adjust
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaveAdjustDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/leave/encash:
+    post:
+      operationId: HrController_encash
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaveEncashDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/leave/carry-forward:
+    post:
+      operationId: HrController_carryForward
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CarryForwardDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/comp-off/me:
+    get:
+      operationId: HrController_myCompOffs
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/comp-off:
+    post:
+      operationId: HrController_compOff
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompOffDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/org-chart:
+    get:
+      operationId: HrController_orgChart
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/team:
+    get:
+      operationId: HrController_myTeam
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/approvals:
+    get:
+      operationId: HrController_approvals
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/approvals/{kind}/{id}:
+    patch:
+      operationId: HrController_decide
+      parameters:
+        - name: kind
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoanDecisionDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/regularizations/me:
+    get:
+      operationId: HrController_myRegs
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/regularizations:
+    post:
+      operationId: HrController_reg
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegularizationDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/overtime/me:
+    get:
+      operationId: HrController_myOt
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/overtime:
+    get:
+      operationId: HrController_otList
+      parameters:
+        - name: month
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_ot
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OvertimeDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/shifts:
+    get:
+      operationId: HrController_shifts
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createShift
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ShiftDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/shifts/roster:
+    get:
+      operationId: HrController_roster
+      parameters:
+        - name: from
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: to
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: HrController_saveRoster
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RosterUpdateDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/shifts/roster/me:
+    get:
+      operationId: HrController_myRoster
+      parameters:
+        - name: from
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: to
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/shifts/{id}:
+    patch:
+      operationId: HrController_updateShift
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ShiftDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: HrController_deleteShift
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/shifts/{id}/assign:
+    post:
+      operationId: HrController_assignShift
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssignShiftDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/people/{employeeId}/details:
+    get:
+      operationId: HrController_details
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: HrController_saveDetails
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PrivateDetailsDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/people/{employeeId}/employment:
+    get:
+      operationId: HrController_employment
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    patch:
+      operationId: HrController_saveEmployment
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmploymentDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/people/{employeeId}/history:
+    get:
+      operationId: HrController_history
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_careerEvent
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CareerEventDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/people/{employeeId}/assets:
+    get:
+      operationId: HrController_empAssets
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/onboarding:
+    get:
+      operationId: HrController_onboardings
+      parameters:
+        - name: status
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_startOnboarding
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartOnboardingDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/onboarding/me:
+    get:
+      operationId: HrController_myOnboarding
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/onboarding/{id}/checklist:
+    patch:
+      operationId: HrController_toggle
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChecklistToggleDto"
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_addItem
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChecklistAddDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/onboarding/{id}/complete:
+    patch:
+      operationId: HrController_completeOnb
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/onboarding/{id}/cancel:
+    patch:
+      operationId: HrController_cancelOnb
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/assets:
+    get:
+      operationId: HrController_assets
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createAsset
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssetDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/assets/{id}:
+    patch:
+      operationId: HrController_updateAsset
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssetDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: HrController_deleteAsset
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/assets/{id}/assign:
+    post:
+      operationId: HrController_assignAsset
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssetAssignDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/assets/{id}/return:
+    post:
+      operationId: HrController_returnAsset
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssetReturnDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/assets/{id}/history:
+    get:
+      operationId: HrController_assetHistory
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/pt-states:
+    get:
+      operationId: HrController_ptStates
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/structure/{employeeId}:
+    get:
+      operationId: HrController_structure
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: HrController_saveStructure
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SalaryStructureDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/structure/{employeeId}/preview:
+    post:
+      operationId: HrController_previewStructure
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SalaryStructureDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/payroll/declarations/me:
+    get:
+      operationId: HrController_myDecl
+      parameters:
+        - name: fy
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: HrController_saveDecl
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeclarationDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/declarations:
+    get:
+      operationId: HrController_decls
+      parameters:
+        - name: fy
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/declarations/{id}/verify:
+    patch:
+      operationId: HrController_verifyDecl
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyDeclarationDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/tax-statement/{employeeId}:
+    get:
+      operationId: HrController_taxStatement
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: fy
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/bank-file:
+    get:
+      operationId: HrController_bankFile
+      parameters:
+        - name: month
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/payroll/statutory-register:
+    get:
+      operationId: HrController_register
+      parameters:
+        - name: month
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/loans/me:
+    get:
+      operationId: HrController_myLoans
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/loans/request:
+    post:
+      operationId: HrController_requestLoan
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoanRequestDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/loans:
+    get:
+      operationId: HrController_loans
+      parameters:
+        - name: status
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createLoan
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoanCreateDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/loans/{id}/recoveries:
+    get:
+      operationId: HrController_loanRecoveries
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/loans/{id}/close:
+    patch:
+      operationId: HrController_closeLoan
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/claims/me:
+    get:
+      operationId: HrController_myClaims
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/claims:
+    post:
+      operationId: HrController_claim
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExpenseClaimDto"
+      responses:
+        "201":
+          description: ""
+    get:
+      operationId: HrController_claims
+      parameters:
+        - name: status
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/claims/{id}:
+    delete:
+      operationId: HrController_withdrawClaim
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/cycles:
+    get:
+      operationId: HrController_cycles
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createCycle
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CycleDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/cycles/{id}:
+    patch:
+      operationId: HrController_updateCycle
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CycleDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/cycles/{id}/launch:
+    post:
+      operationId: HrController_launch
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/cycles/{id}/close:
+    post:
+      operationId: HrController_closeCycle
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/cycles/{id}/reviews:
+    get:
+      operationId: HrController_cycleReviews
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/goals/{employeeId}:
+    get:
+      operationId: HrController_goals
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: cycleId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/goals:
+    post:
+      operationId: HrController_createGoal
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/goals/{id}:
+    patch:
+      operationId: HrController_updateGoal
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: HrController_deleteGoal
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/reviews/me:
+    get:
+      operationId: HrController_myReviews
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/reviews/team:
+    get:
+      operationId: HrController_teamReviews
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/performance/reviews/{id}/self:
+    post:
+      operationId: HrController_selfReview
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SelfReviewDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/reviews/{id}/manager:
+    post:
+      operationId: HrController_mgrReview
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ManagerReviewDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/performance/reviews/{id}/finalize:
+    patch:
+      operationId: HrController_finalize
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FinalizeReviewDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/jobs:
+    get:
+      operationId: HrController_jobs
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createJob
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/recruitment/jobs/{id}:
+    patch:
+      operationId: HrController_updateJob
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/candidates:
+    get:
+      operationId: HrController_candidates
+      parameters:
+        - name: jobId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_addCandidate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CandidateDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/recruitment/candidates/{id}/status:
+    patch:
+      operationId: HrController_candidateStatus
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CandidateStatusDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/board:
+    get:
+      operationId: HrController_board
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/my-interviews:
+    get:
+      operationId: HrController_myInterviews
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/applications/{id}:
+    get:
+      operationId: HrController_pipeline
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/interviews:
+    post:
+      operationId: HrController_schedule
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InterviewDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/recruitment/interviews/{id}/status:
+    patch:
+      operationId: HrController_interviewStatus
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InterviewStatusDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/interviews/{id}/feedback:
+    post:
+      operationId: HrController_feedback
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FeedbackDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/recruitment/offers:
+    post:
+      operationId: HrController_offer
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OfferDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/recruitment/offers/{id}/status:
+    patch:
+      operationId: HrController_offerStatus
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OfferStatusDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/recruitment/offers/{id}/convert:
+    post:
+      operationId: HrController_convert
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConvertCandidateDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/announcements:
+    get:
+      operationId: HrController_feed
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_announce
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnnouncementDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/announcements/{id}:
+    patch:
+      operationId: HrController_updateAnnouncement
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnnouncementDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: HrController_deleteAnnouncement
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/training/courses:
+    get:
+      operationId: HrController_courses
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createCourse
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CourseDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/training/courses/{id}:
+    patch:
+      operationId: HrController_updateCourse
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CourseDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/training/courses/{id}/enroll:
+    post:
+      operationId: HrController_enroll
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrollDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/training/courses/{id}/enrollments:
+    get:
+      operationId: HrController_enrollments
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/training/me:
+    get:
+      operationId: HrController_myTraining
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/training/me/{id}:
+    patch:
+      operationId: HrController_updateTraining
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrollmentProgressDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/surveys:
+    get:
+      operationId: HrController_surveys
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_createSurvey
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SurveyDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/surveys/{id}:
+    patch:
+      operationId: HrController_updateSurvey
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SurveyDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/surveys/{id}/status:
+    patch:
+      operationId: HrController_surveyStatus
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SurveyStatusDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/surveys/{id}/answer:
+    post:
+      operationId: HrController_answer
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SurveyAnswerDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/surveys/{id}/results:
+    get:
+      operationId: HrController_results
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/helpdesk/me:
+    get:
+      operationId: HrController_myTickets
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/hr/helpdesk:
+    get:
+      operationId: HrController_tickets
+      parameters:
+        - name: status
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_raise
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/helpdesk/{id}/comments:
+    post:
+      operationId: HrController_comment
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketCommentDto"
+      responses:
+        "201":
+          description: ""
+  /api/hr/helpdesk/{id}:
+    patch:
+      operationId: HrController_updateTicket
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketUpdateDto"
+      responses:
+        "200":
+          description: ""
+  /api/hr/reports/summary:
+    get:
+      operationId: HrController_summary
+      parameters:
+        - name: from
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: to
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/hr/promotions:
+    get:
+      operationId: HrController_listPromotions
+      parameters:
+        - name: employeeId
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: HrController_submitPromotion
       parameters: []
       responses:
         "201":
           description: ""
-  /api/notifications/clear:
-    delete:
-      operationId: NotificationsController_clearAll
-      parameters: []
+  /api/hr/promotions/{id}/approve:
+    post:
+      operationId: HrController_approvePromotion
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
       responses:
-        "200":
+        "201":
+          description: ""
+  /api/hr/promotions/{id}/reject:
+    post:
+      operationId: HrController_rejectPromotion
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
           description: ""
   /api/departments:
     post:
@@ -604,6 +2525,44 @@ paths:
       responses:
         "201":
           description: ""
+  /api/attendance/step-out:
+    post:
+      operationId: AttendanceController_stepOut
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StepOutDto"
+      responses:
+        "201":
+          description: ""
+  /api/attendance/step-in:
+    post:
+      operationId: AttendanceController_stepIn
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StepInDto"
+      responses:
+        "201":
+          description: ""
+  /api/attendance/{id}/outings:
+    get:
+      operationId: AttendanceController_getOutings
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
   /api/attendance:
     post:
       operationId: AttendanceController_create
@@ -642,6 +2601,18 @@ paths:
       responses:
         "200":
           description: ""
+  /api/attendance/timeline/{employeeId}:
+    get:
+      operationId: AttendanceController_getEmployeeTimeline
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
   /api/attendance/{id}:
     get:
       operationId: AttendanceController_findOne
@@ -664,6 +2635,32 @@ paths:
             type: string
       responses:
         "200":
+          description: ""
+  /api/attendance/{id}/waive-late:
+    patch:
+      operationId: AttendanceController_toggleWaiveLate
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/attendance/waive-late-by-date:
+    post:
+      operationId: AttendanceController_waiveLateByDate
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/attendance/admin/save-day:
+    post:
+      operationId: AttendanceController_adminSaveDay
+      parameters: []
+      responses:
+        "201":
           description: ""
   /api/attendance/revoke/{employeeId}:
     post:
@@ -862,15 +2859,17 @@ paths:
       responses:
         "200":
           description: ""
+  /api/projects/tasks/alarm:
+    get:
+      operationId: ProjectsController_taskAlarm
+      parameters: []
+      responses:
+        "200":
+          description: ""
   /api/projects/tasks/company:
     get:
       operationId: ProjectsController_findAllTasksByCompany
-      parameters:
-        - name: companyId
-          required: true
-          in: query
-          schema:
-            type: string
+      parameters: []
       responses:
         "200":
           description: ""
@@ -920,6 +2919,211 @@ paths:
       responses:
         "200":
           description: ""
+  /api/tasks:
+    get:
+      operationId: TasksController_list
+      parameters:
+        - name: projectId
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: assigneeId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: TasksController_create
+      parameters: []
+      responses:
+        "201":
+          description: ""
+  /api/tasks/{id}:
+    get:
+      operationId: TasksController_detail
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    put:
+      operationId: TasksController_update
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: TasksController_remove
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/tasks/{id}/move:
+    patch:
+      operationId: TasksController_move
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/tasks/{id}/comments:
+    get:
+      operationId: TasksController_comments
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: TasksController_addComment
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/tasks/{id}/activity:
+    get:
+      operationId: TasksController_activity
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/tasks/{id}/time-logs:
+    get:
+      operationId: TasksController_timeLogs
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: TasksController_logTime
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/internal/task-alarms/tick:
+    get:
+      operationId: TaskAlarmController_tick
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/chat/projects:
+    get:
+      operationId: ProjectChatController_myProjects
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/chat/projects/{projectId}:
+    get:
+      operationId: ProjectChatController_project
+      parameters:
+        - name: projectId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/chat/projects/{projectId}/messages:
+    get:
+      operationId: ProjectChatController_list
+      parameters:
+        - name: projectId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: before
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: ProjectChatController_send
+      parameters:
+        - name: projectId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/chat/messages/{id}:
+    delete:
+      operationId: ProjectChatController_remove
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/chat/upload:
+    post:
+      operationId: ProjectChatController_upload
+      parameters: []
+      responses:
+        "201":
+          description: ""
   /api/finance/payroll:
     post:
       operationId: FinanceController_createPayroll
@@ -960,6 +3164,11 @@ paths:
           in: query
           schema:
             type: number
+        - name: includeExited
+          required: true
+          in: query
+          schema:
+            type: string
       responses:
         "200":
           description: ""
@@ -1088,7 +3297,52 @@ paths:
       responses:
         "200":
           description: ""
+  /api/finance/salary-holds:
+    get:
+      operationId: FinanceController_listSalaryHolds
+      parameters:
+        - name: companyId
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: state
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: employeeId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/finance/payroll/{id}/release-hold:
+    post:
+      operationId: FinanceController_releaseHold
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
   /api/finance/payroll/{id}:
+    get:
+      operationId: FinanceController_findOnePayroll
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
     patch:
       operationId: FinanceController_updatePayroll
       parameters:
@@ -1123,6 +3377,52 @@ paths:
       responses:
         "201":
           description: ""
+  /api/payroll/{id}/slip:
+    get:
+      operationId: PayrollAliasController_getPayrollSlip
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/payroll/{id}:
+    get:
+      operationId: PayrollAliasController_findOnePayroll
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/payroll/employee/{employeeId}:
+    get:
+      operationId: PayrollAliasController_findByEmployee
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: month
+          required: true
+          in: query
+          schema:
+            type: number
+        - name: year
+          required: true
+          in: query
+          schema:
+            type: number
+      responses:
+        "200":
+          description: ""
   /api/time-tracking/start:
     post:
       operationId: TimeTrackingController_start
@@ -1142,6 +3442,42 @@ paths:
       responses:
         "200":
           description: ""
+  /api/time-tracking/active/{employeeId}:
+    get:
+      operationId: TimeTrackingController_active
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/time-tracking/summary:
+    get:
+      operationId: TimeTrackingController_summary
+      parameters:
+        - name: employeeId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/time-tracking/team-summary:
+    get:
+      operationId: TimeTrackingController_teamSummary
+      parameters:
+        - name: companyId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
   /api/time-tracking:
     get:
       operationId: TimeTrackingController_findAll
@@ -1149,6 +3485,39 @@ paths:
         - name: employeeId
           required: true
           in: query
+          schema:
+            type: string
+        - name: from
+          required: true
+          in: query
+          schema:
+            type: string
+        - name: to
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/time-tracking/{id}:
+    put:
+      operationId: TimeTrackingController_update
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: TimeTrackingController_remove
+      parameters:
+        - name: id
+          required: true
+          in: path
           schema:
             type: string
       responses:
@@ -1591,6 +3960,468 @@ paths:
       responses:
         "200":
           description: ""
+  /api/offboarding/me:
+    get:
+      operationId: OffboardingController_getMine
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/resign:
+    post:
+      operationId: OffboardingController_resign
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResignDto"
+      responses:
+        "201":
+          description: ""
+  /api/offboarding/{id}/withdraw:
+    patch:
+      operationId: OffboardingController_withdraw
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/offboarding:
+    get:
+      operationId: OffboardingController_findAll
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: OffboardingController_initiate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitiateExitDto"
+      responses:
+        "201":
+          description: ""
+  /api/offboarding/stats:
+    get:
+      operationId: OffboardingController_stats
+      parameters:
+        - name: companyId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}:
+    get:
+      operationId: OffboardingController_findOne
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    patch:
+      operationId: OffboardingController_update
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateExitDto"
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}/approve:
+    patch:
+      operationId: OffboardingController_approve
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveExitDto"
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}/reject:
+    patch:
+      operationId: OffboardingController_reject
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionNoteDto"
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}/cancel:
+    patch:
+      operationId: OffboardingController_cancel
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionNoteDto"
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}/checklist:
+    patch:
+      operationId: OffboardingController_updateChecklist
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChecklistUpdateDto"
+      responses:
+        "200":
+          description: ""
+  /api/offboarding/{id}/complete:
+    patch:
+      operationId: OffboardingController_complete
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteExitDto"
+      responses:
+        "200":
+          description: ""
+  /api/documents/me:
+    get:
+      operationId: DocumentsController_mine
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/documents/me/policies/{id}:
+    get:
+      operationId: DocumentsController_myPolicy
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/me/policies/{id}/acknowledge:
+    post:
+      operationId: DocumentsController_acknowledgePolicy
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/documents/me/received/{id}:
+    get:
+      operationId: DocumentsController_myReceived
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/me/received/{id}/acknowledge:
+    post:
+      operationId: DocumentsController_acknowledgeReceived
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/documents/recipients:
+    get:
+      operationId: DocumentsController_recipients
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/documents/brands:
+    get:
+      operationId: DocumentsController_listBrands
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: DocumentsController_createBrand
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDocumentBrandDto"
+      responses:
+        "201":
+          description: ""
+  /api/documents/brands/{id}:
+    patch:
+      operationId: DocumentsController_updateBrand
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateDocumentBrandDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: DocumentsController_removeBrand
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/brands/{id}/activate:
+    patch:
+      operationId: DocumentsController_activateBrand
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/deliveries:
+    get:
+      operationId: DocumentsController_deliveries
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/documents/deliveries/{id}/revoke:
+    patch:
+      operationId: DocumentsController_revoke
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents:
+    get:
+      operationId: DocumentsController_list
+      parameters: []
+      responses:
+        "200":
+          description: ""
+    post:
+      operationId: DocumentsController_create
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDocumentDto"
+      responses:
+        "201":
+          description: ""
+  /api/documents/{id}:
+    get:
+      operationId: DocumentsController_findOne
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+    patch:
+      operationId: DocumentsController_update
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateDocumentDto"
+      responses:
+        "200":
+          description: ""
+    delete:
+      operationId: DocumentsController_remove
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/{id}/duplicate:
+    post:
+      operationId: DocumentsController_duplicate
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/documents/{id}/publish:
+    patch:
+      operationId: DocumentsController_publish
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishDocumentDto"
+      responses:
+        "200":
+          description: ""
+  /api/documents/{id}/acknowledgements:
+    get:
+      operationId: DocumentsController_acknowledgements
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/documents/{id}/send:
+    post:
+      operationId: DocumentsController_send
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "201":
+          description: ""
+  /api/shared-documents/{token}:
+    get:
+      operationId: SharedDocumentsController_byToken
+      parameters:
+        - name: token
+          required: true
+          in: path
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ""
+  /api/assistant/usage:
+    get:
+      operationId: AssistantController_usage
+      parameters: []
+      responses:
+        "200":
+          description: ""
+  /api/assistant/chat:
+    post:
+      operationId: AssistantController_chat
+      parameters: []
+      responses:
+        "201":
+          description: ""
 info:
   title: Difmo CRM API
   description: The Difmo CRM API description
@@ -1612,6 +4443,15 @@ components:
     ChangePasswordDto:
       type: object
       properties: {}
+    RegisterBiometricDto:
+      type: object
+      properties: {}
+    RevokeBiometricDto:
+      type: object
+      properties: {}
+    BiometricLoginDto:
+      type: object
+      properties: {}
     CreateCompanyDto:
       type: object
       properties: {}
@@ -1627,6 +4467,159 @@ components:
     UpdateEmployeeDto:
       type: object
       properties: {}
+    SettingsDto:
+      type: object
+      properties: {}
+    LeaveTypeDto:
+      type: object
+      properties: {}
+    LeaveAdjustDto:
+      type: object
+      properties: {}
+    LeaveEncashDto:
+      type: object
+      properties: {}
+    CarryForwardDto:
+      type: object
+      properties: {}
+    CompOffDto:
+      type: object
+      properties: {}
+    LoanDecisionDto:
+      type: object
+      properties: {}
+    RegularizationDto:
+      type: object
+      properties: {}
+    OvertimeDto:
+      type: object
+      properties: {}
+    ShiftDto:
+      type: object
+      properties: {}
+    RosterUpdateDto:
+      type: object
+      properties: {}
+    AssignShiftDto:
+      type: object
+      properties: {}
+    PrivateDetailsDto:
+      type: object
+      properties: {}
+    EmploymentDto:
+      type: object
+      properties: {}
+    CareerEventDto:
+      type: object
+      properties: {}
+    StartOnboardingDto:
+      type: object
+      properties: {}
+    ChecklistToggleDto:
+      type: object
+      properties: {}
+    ChecklistAddDto:
+      type: object
+      properties: {}
+    AssetDto:
+      type: object
+      properties: {}
+    AssetAssignDto:
+      type: object
+      properties: {}
+    AssetReturnDto:
+      type: object
+      properties: {}
+    SalaryStructureDto:
+      type: object
+      properties: {}
+    DeclarationDto:
+      type: object
+      properties: {}
+    VerifyDeclarationDto:
+      type: object
+      properties: {}
+    LoanRequestDto:
+      type: object
+      properties: {}
+    LoanCreateDto:
+      type: object
+      properties: {}
+    ExpenseClaimDto:
+      type: object
+      properties: {}
+    CycleDto:
+      type: object
+      properties: {}
+    GoalDto:
+      type: object
+      properties: {}
+    SelfReviewDto:
+      type: object
+      properties: {}
+    ManagerReviewDto:
+      type: object
+      properties: {}
+    FinalizeReviewDto:
+      type: object
+      properties: {}
+    JobDto:
+      type: object
+      properties: {}
+    CandidateDto:
+      type: object
+      properties: {}
+    CandidateStatusDto:
+      type: object
+      properties: {}
+    InterviewDto:
+      type: object
+      properties: {}
+    InterviewStatusDto:
+      type: object
+      properties: {}
+    FeedbackDto:
+      type: object
+      properties: {}
+    OfferDto:
+      type: object
+      properties: {}
+    OfferStatusDto:
+      type: object
+      properties: {}
+    ConvertCandidateDto:
+      type: object
+      properties: {}
+    AnnouncementDto:
+      type: object
+      properties: {}
+    CourseDto:
+      type: object
+      properties: {}
+    EnrollDto:
+      type: object
+      properties: {}
+    EnrollmentProgressDto:
+      type: object
+      properties: {}
+    SurveyDto:
+      type: object
+      properties: {}
+    SurveyStatusDto:
+      type: object
+      properties: {}
+    SurveyAnswerDto:
+      type: object
+      properties: {}
+    TicketDto:
+      type: object
+      properties: {}
+    TicketCommentDto:
+      type: object
+      properties: {}
+    TicketUpdateDto:
+      type: object
+      properties: {}
     CreateDepartmentDto:
       type: object
       properties: {}
@@ -1640,6 +4633,12 @@ components:
       type: object
       properties: {}
     CheckOutDto:
+      type: object
+      properties: {}
+    StepOutDto:
+      type: object
+      properties: {}
+    StepInDto:
       type: object
       properties: {}
     CreateAttendanceDto:
@@ -1658,5 +4657,41 @@ components:
       type: object
       properties: {}
     CompanyDocsDto:
+      type: object
+      properties: {}
+    ResignDto:
+      type: object
+      properties: {}
+    InitiateExitDto:
+      type: object
+      properties: {}
+    ApproveExitDto:
+      type: object
+      properties: {}
+    DecisionNoteDto:
+      type: object
+      properties: {}
+    ChecklistUpdateDto:
+      type: object
+      properties: {}
+    CompleteExitDto:
+      type: object
+      properties: {}
+    UpdateExitDto:
+      type: object
+      properties: {}
+    CreateDocumentBrandDto:
+      type: object
+      properties: {}
+    UpdateDocumentBrandDto:
+      type: object
+      properties: {}
+    CreateDocumentDto:
+      type: object
+      properties: {}
+    UpdateDocumentDto:
+      type: object
+      properties: {}
+    PublishDocumentDto:
       type: object
       properties: {}
