@@ -76,6 +76,7 @@ import { AssistantModule } from './modules/assistant/assistant.module';
 import { AssistantReminder, AssistantUsage } from './modules/assistant/assistant.entities';
 import { BiometricCredential } from './modules/auth/biometric-credential.entity';
 import { ConnectorToken } from './modules/connectors/connector-token.entity';
+import { ConnectorPolicy, ConnectorAuditLog } from './modules/connectors/connector-extras.entity';
 import { ConnectorsModule } from './modules/connectors/connectors.module';
 
 @Module({
@@ -156,6 +157,8 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
           OvertimeRequest,
           ProjectMessage,
           ConnectorToken,
+          ConnectorPolicy,
+          ConnectorAuditLog,
           ...HR_ENTITIES,
         ];
         if (dbUrl) {

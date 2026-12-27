@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConnectorToken } from './connector-token.entity';
+import { ConnectorPolicy, ConnectorAuditLog } from './connector-extras.entity';
 import { ConnectorsService } from './connectors.service';
 import { ConnectorsController } from './connectors.controller';
 import { McpController } from './mcp.controller';
@@ -15,6 +16,8 @@ import { Expense } from '../finance/entities/expense.entity';
   imports: [
     TypeOrmModule.forFeature([
       ConnectorToken,
+      ConnectorPolicy,
+      ConnectorAuditLog,
       Task,
       Project,
       Employee,

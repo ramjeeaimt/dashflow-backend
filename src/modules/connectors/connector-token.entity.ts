@@ -19,6 +19,9 @@ export class ConnectorToken {
   @Column({ type: 'uuid', nullable: true })
   createdByUserId: string | null;
 
+  @Column({ type: 'varchar', length: 120, nullable: true })
+  createdByName: string | null;
+
   @Column({ type: 'varchar', length: 120 })
   name: string;
 
@@ -34,6 +37,24 @@ export class ConnectorToken {
 
   @Column({ type: 'boolean', default: true })
   isActive: boolean;
+
+  @Column({ type: 'varchar', length: 24, default: 'approved' })
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+
+  @Column({ type: 'uuid', nullable: true })
+  approvedByUserId: string | null;
+
+  @Column({ type: 'int', default: 500 })
+  dailyLimit: number;
+
+  @Column({ type: 'int', default: 0 })
+  todayUsageCount: number;
+
+  @Column({ type: 'varchar', length: 10, nullable: true })
+  lastUsageDate: string | null;
+
+  @Column({ type: 'int', default: 0 })
+  totalUsageCount: number;
 
   @Column({ type: 'timestamp', nullable: true })
   expiresAt: Date | null;
