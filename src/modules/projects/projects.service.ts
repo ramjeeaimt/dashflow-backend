@@ -336,6 +336,50 @@ export class ProjectsService {
       const updatedProject = await this.findOneProject(id);
 
       if (updatedProject && updatedFields.length > 0) {
+        // Notify newly assigned employees on project update
+        const oldSet = new Set(this.normalizeAssigned(oldProject?.assignedPeople));
+        const newIds = this.normalizeAssigned(updatedProject.assignedPeople).filter(
+          (empId) => !oldSet.has(empId),
+        );
+        if (newIds.length > 0) {
+          this.employeeRepository
+            .find({
+              where: { id: In(newIds), companyId: updatedProject.companyId, isDeleted: false },
+              relations: ['user'],
+            })
+            .then((employees) => {
+              const recipients = employees.filter(
+                (e) =>
+                  e.user?.isActive !== false &&
+                  !['inactive', 'terminated', 'resigned', 'left'].includes(
+                    String(e.status).trim().toLowerCase(),
+                  ),
+              );
+              const recipientIds = recipients.map((emp) => emp.userId).filter(Boolean);
+              const recipientEmails = recipients.map((emp) => emp.user?.email).filter(Boolean);
+              if (recipientIds.length > 0) {
+                return this.notificationsService.send({
+                  title: 'Difmo Pvt Ltd: New Project Assignment',
+                  message: `You have been assigned to project: ${updatedProject.projectName}.`,
+                  type: 'both',
+                  recipientFilter: 'custom',
+                  recipientIds,
+                  recipientEmails,
+                  companyId: updatedProject.companyId,
+                  metadata: {
+                    type: 'PROJECT_ASSIGNED',
+                    projectId: updatedProject.id,
+                    projectName: updatedProject.projectName,
+                    deadline: updatedProject.deadline,
+                  },
+                });
+              }
+            })
+            .catch((err) => {
+              console.error('[ProjectsService] Failed to notify newly assigned employees:', err.message);
+            });
+        }
+
         // 1. Notify Admins about the project update with changed fields (run in background)
         Promise.all([
           this.resolveEmployeeNames(oldProject?.assignedPeople),
