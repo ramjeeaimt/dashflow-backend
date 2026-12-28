@@ -813,21 +813,29 @@ export class TasksService implements OnModuleInit {
     companyId: string,
   ): Promise<string[]> {
     if (!employeeId || !companyId) return [];
+    return (await this.directProjects(employeeId, companyId)).map(p => p.id);
+  }
+
+  private async directProjects(employeeId: string | null, companyId: string): Promise<Project[]> {
+    if (!employeeId || !companyId) return [];
     const projects = await this.projectRepository.find({
-      where: { companyId }, select: ['id', 'assignedPeople'],
+      where: { companyId }, select: ['id', 'assignedPeople', 'projectName', 'phase', 'status'],
     });
-    const ids = new Set<string>();
-    for (const p of projects) {
+    return projects.filter(p => {
       const people = Array.isArray(p.assignedPeople)
         ? p.assignedPeople
         : String(p.assignedPeople || '')
             .replace(/[{}"]/g, '')
             .split(',');
-      if (people.map((x) => String(x).trim()).includes(employeeId)) {
-        ids.add(p.id);
-      }
-    }
-    return [...ids];
+      return people.some(value => String(value).trim() === employeeId);
+    });
+  }
+
+  async myProjects(actor: TaskActor) {
+    const projects = await this.directProjects(actor.employeeId, actor.companyId);
+    return projects.filter(isActiveProject).map(({ id, projectName, phase, status }) => ({
+      id, projectName, phase, status,
+    }));
   }
 
   /** Loads a task in the actor's company that they are allowed to see, or throws. */

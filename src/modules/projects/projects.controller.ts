@@ -87,6 +87,13 @@ export class ProjectsController {
     };
   }
 
+  @Get('mine')
+  @CheckAbilities({ action: Action.Read, subject: 'project' })
+  async myProjects(@Request() req: any) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.myProjects(actor);
+  }
+
   // Tasks (MUST be before parameterized `:id` routes to avoid swallowing).
   // Kept for the mobile app; they run through TasksService so they get the same
   // company scoping, visibility rules, status mapping and activity log as /tasks.
