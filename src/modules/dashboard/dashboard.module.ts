@@ -1,3 +1,6 @@
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { Project } from '../projects/entities/project.entity';
+import { Task } from '../projects/entities/task.entity';
 import { Module } from '@nestjs/common';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
@@ -11,6 +14,7 @@ import { FinanceModule } from '../finance/finance.module';
 
 @Module({
   imports: [
+    TypeOrmModule.forFeature([Project, Task]),
     EmployeeModule,
     AttendanceModule,
     ProjectsModule,

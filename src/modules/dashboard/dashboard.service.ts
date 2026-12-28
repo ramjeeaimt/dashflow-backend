@@ -1,7 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { Project } from '../projects/entities/project.entity';
+import { Task } from '../projects/entities/task.entity';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { EmployeeService } from '../employees/employee.service';
 import { AttendanceService } from '../attendance/attendance.service';
-import { ProjectsService } from '../projects/projects.service';
+import { ProjectsService, isActiveProject } from '../projects/projects.service';
 import { LeavesService } from '../leaves/leaves.service';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { FinanceService } from '../finance/finance.service';
@@ -14,6 +18,8 @@ const isTaskDone = (t: any) => normalizeTaskStatus(t?.status) === 'done';
 @Injectable()
 export class DashboardService {
   constructor(
+    @InjectRepository(Project) private readonly projects: Repository<Project>,
+    @InjectRepository(Task) private readonly tasks: Repository<Task>,
     private readonly employeeService: EmployeeService,
     private readonly attendanceService: AttendanceService,
     private readonly projectsService: ProjectsService,
@@ -23,36 +29,29 @@ export class DashboardService {
   ) {}
 
   async getMetrics(companyId: string, userId?: string) {
-    if (!companyId) {
-      console.warn('[DashboardService] getMetrics called without companyId');
-      return { totalEmployees: 0, presentToday: 0, tasksCompleted: 0, avgProductivity: 0, activeProjects: 0 };
-    }
+    if (!companyId) throw new BadRequestException('Select a workspace.');
 
-    console.log(`[DashboardService] Fetching metrics for company: ${companyId}, user: ${userId || 'all'}`);
-    
     // Use IST today string to match attendance date logic
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     
-    const [totalEmployees, activeEmployees, formerEmployees, attendanceToday, tasks, projects] = await Promise.all([
+    const [totalEmployees, activeEmployees, attendanceToday, tasks, projects] = await Promise.all([
         // COUNT instead of hydrating every employee row — only the total is used
         this.employeeService.countByCompany(companyId),
         this.employeeService.countActiveByCompany(companyId),
-        this.employeeService.countFormerByCompany(companyId),
         // Company-wide attendance for the "Present Today" count
         this.attendanceService.findAll({
             companyId,
             startDate: today,
             endDate: today,
         }),
-        this.projectsService.findAllTasksByCompany(companyId),
-        this.projectsService.findAllProjects(companyId),
+        this.tasks.find({
+          where: { companyId },
+          select: ['id', 'status', 'assigneeId', 'createdById'],
+        }),
+        this.projects.find({ where: { companyId }, select: ['id', 'status', 'phase'] }),
     ]);
 
-    const activeProjects = projects.filter(
-      (p: any) =>
-        String(p?.status || '').toLowerCase() === 'active' &&
-        String(p?.phase || '').toLowerCase() !== 'completed',
-    ).length;
+    const activeProjects = projects.filter(isActiveProject).length;
 
     let displayTasks = tasks;
     if (userId) {
@@ -83,7 +82,8 @@ export class DashboardService {
     return {
       totalEmployees,
       activeEmployees,
-      formerEmployees,
+      formerEmployees: Math.max(0, totalEmployees - activeEmployees),
+      workspaceEmpty: totalEmployees === 0 && projects.length === 0 && tasks.length === 0 && attendanceToday.length === 0,
       presentToday: attendanceToday.length,
       attendanceBreakdown,
       userStatus: userAttendance ? (userAttendance as any).status : 'absent',
