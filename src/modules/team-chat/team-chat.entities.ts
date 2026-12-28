@@ -22,6 +22,12 @@ export class ChatChannel {
   @Column({ type: 'varchar', length: 255, nullable: true })
   description: string | null;
 
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  topic: string | null;
+
+  @Column({ type: 'boolean', default: false })
+  isArchived: boolean;
+
   @Column({ type: 'varchar', length: 20, default: 'public' })
   type: 'public' | 'private' | 'dm';
 
@@ -58,6 +64,9 @@ export class ChatChannelMember {
 
   @Column({ type: 'timestamp', nullable: true })
   lastReadAt: Date | null;
+
+  @Column({ type: 'boolean', default: false })
+  isStarred: boolean;
 
   @CreateDateColumn()
   joinedAt: Date;

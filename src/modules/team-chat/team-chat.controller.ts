@@ -48,6 +48,34 @@ export class TeamChatController {
     return this.service.openDm(companyOf(req), req.user, body?.targetUserId);
   }
 
+  @Get('channels/:id')
+  channelDetail(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.service.getChannelDetail(companyOf(req), id, req.user.id);
+  }
+
+  @Patch('channels/:id')
+  updateChannel(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { name?: string; description?: string; topic?: string; isArchived?: boolean },
+    @Request() req: any,
+  ) {
+    return this.service.updateChannel(companyOf(req), id, req.user.id, body);
+  }
+
+  @Patch('channels/:id/preferences')
+  preferences(@Param('id', ParseUUIDPipe) id: string, @Body() body: { isStarred?: boolean }, @Request() req: any) {
+    return this.service.updatePreferences(companyOf(req), id, req.user.id, body);
+  }
+
+  @Delete('channels/:id/members/:userId')
+  removeMember(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Request() req: any,
+  ) {
+    return this.service.removeMember(companyOf(req), id, req.user.id, userId);
+  }
+
   @Get('channels/:id/members')
   getMembers(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     return this.service.getChannelMembers(companyOf(req), id, req.user.id);
@@ -64,9 +92,14 @@ export class TeamChatController {
     @Query('parentId') parentId?: string,
     @Query('search') search?: string,
     @Query('before') before?: string,
+    @Query('pinnedOnly') pinnedOnly?: string,
+    @Query('filesOnly') filesOnly?: string,
+    @Query('messageId') messageId?: string,
     @Request() req?: any,
   ) {
-    return this.service.getMessages(companyOf(req), id, req.user.id, { parentId, search, before });
+    return this.service.getMessages(companyOf(req), id, req.user.id, {
+      parentId, search, before, messageId, pinnedOnly: pinnedOnly === 'true', filesOnly: filesOnly === 'true',
+    });
   }
 
   @Post('channels/:id/messages')

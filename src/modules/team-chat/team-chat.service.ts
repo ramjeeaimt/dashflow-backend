@@ -6,7 +6,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, Repository } from 'typeorm';
+import { Brackets, In, Repository } from 'typeorm';
 import {
   ChatAttachment,
   ChatChannel,
@@ -44,6 +44,19 @@ export class TeamChatService implements OnModuleInit {
   private displayName(user: any): string {
     const full = `${user?.firstName || ''} ${user?.lastName || ''}`.trim();
     return full || user?.name || user?.email || 'Teammate';
+  }
+
+  private channelName(value: unknown): string {
+    const name = String(value || '').trim().toLowerCase().replace(/^#/, '')
+      .replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!name || name.length > 120) throw new BadRequestException('Use a channel name between 1 and 120 characters.');
+    return name;
+  }
+
+  private channelText(value: unknown): string | null {
+    const text = String(value ?? '').trim();
+    if (text.length > 255) throw new BadRequestException('Topic and description can be up to 255 characters.');
+    return text || null;
   }
 
   /**
@@ -213,14 +226,19 @@ export class TeamChatService implements OnModuleInit {
           peerAvatar: peer?.avatar || null,
           peerDesignation: peer?.designation || null,
           unreadCount,
+          isStarred: membership?.isStarred || false,
         });
       } else {
         channels.push({
           id: ch.id,
           name: ch.name,
           description: ch.description,
+          topic: ch.topic,
+          isArchived: ch.isArchived,
+          isStarred: membership?.isStarred || false,
           type: ch.type,
           isMember: memberChannelIds.has(ch.id),
+          canManage: membership?.role === 'owner',
           unreadCount,
           createdAt: ch.createdAt.toISOString(),
         });
@@ -241,15 +259,11 @@ export class TeamChatService implements OnModuleInit {
   async createChannel(
     companyId: string,
     user: any,
-    body: { name?: string; description?: string; type?: 'public' | 'private'; memberIds?: string[] },
+    body: { name?: string; description?: string; topic?: string; type?: 'public' | 'private'; memberIds?: string[] },
   ) {
-    const cleanName = String(body?.name || '')
-      .trim()
-      .toLowerCase()
-      .replace(/^#/, '')
-      .replace(/[^a-z0-9-_]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    if (!cleanName) throw new BadRequestException('Channel name is required.');
+    const cleanName = this.channelName(body?.name);
+    const description = this.channelText(body?.description);
+    const topic = this.channelText(body?.topic);
 
     const type = body?.type === 'private' ? 'private' : 'public';
     await this.assertWorksHere(companyId, user.id);
@@ -258,7 +272,8 @@ export class TeamChatService implements OnModuleInit {
       this.channelRepo.create({
         companyId,
         name: cleanName,
-        description: body?.description ? String(body.description).trim() : null,
+        description,
+        topic,
         type,
         createdByUserId: user.id,
       }),
@@ -331,12 +346,89 @@ export class TeamChatService implements OnModuleInit {
     return { ch, member };
   }
 
+  async getChannelDetail(companyId: string, channelId: string, userId: string) {
+    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
+    const [members, people, messageCount] = await Promise.all([
+      this.memberRepo.find({ where: { channelId }, order: { joinedAt: 'ASC' } }),
+      this.people(companyId),
+      this.messageRepo.count({ where: { channelId, isDeleted: false } }),
+    ]);
+    const byId = new Map(people.map((person) => [person.id, person]));
+    return {
+      ...ch,
+      canManage: ch.type !== 'dm' && member?.role === 'owner',
+      isStarred: member?.isStarred || false,
+      messageCount,
+      creatorName: ch.createdByUserId ? byId.get(ch.createdByUserId)?.name || 'Former teammate' : 'Teammate',
+      members: members.map((entry) => ({
+        userId: entry.userId, role: entry.role, joinedAt: entry.joinedAt,
+        name: byId.get(entry.userId)?.name || 'Former teammate',
+        avatar: byId.get(entry.userId)?.avatar || null,
+        designation: byId.get(entry.userId)?.designation || null,
+        active: byId.get(entry.userId)?.active || false,
+      })),
+    };
+  }
+
+  async updateChannel(
+    companyId: string, channelId: string, userId: string,
+    body: { name?: string; description?: string; topic?: string; isArchived?: boolean },
+  ) {
+    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
+    if (ch.type === 'dm' || member?.role !== 'owner') {
+      throw new ForbiddenException('Only the channel owner can change channel details.');
+    }
+    if (body.name !== undefined) ch.name = this.channelName(body.name);
+    if (body.description !== undefined) ch.description = this.channelText(body.description);
+    if (body.topic !== undefined) ch.topic = this.channelText(body.topic);
+    if (body.isArchived !== undefined) {
+      if (typeof body.isArchived !== 'boolean') throw new BadRequestException('isArchived must be a boolean.');
+      ch.isArchived = body.isArchived;
+    }
+    await this.channelRepo.save(ch);
+    await this.notifyChannelMembers(channelId, 'updated');
+    return this.getChannelDetail(companyId, channelId, userId);
+  }
+
+  private async notifyChannelMembers(channelId: string, action: string) {
+    const payload = { action, channelId };
+    this.gateway.sendToChannel(channelId, 'team_chat:channel', payload);
+    const members = await this.memberRepo.find({ where: { channelId } });
+    for (const member of members) this.gateway.sendToUser(member.userId, 'team_chat:channel', payload);
+  }
+
+  async updatePreferences(companyId: string, channelId: string, userId: string, body: { isStarred?: boolean }) {
+    const { member } = await this.assertAccess(companyId, channelId, userId);
+    if (typeof body.isStarred !== 'boolean') throw new BadRequestException('isStarred must be a boolean.');
+    if (member) await this.memberRepo.update(member.id, { isStarred: body.isStarred });
+    else await this.memberRepo.save(this.memberRepo.create({ channelId, userId, role: 'member', isStarred: body.isStarred }));
+    this.gateway.sendToUser(userId, 'team_chat:channel', { action: 'preferences', channelId });
+    return { isStarred: body.isStarred };
+  }
+
+  async removeMember(companyId: string, channelId: string, userId: string, targetUserId: string) {
+    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
+    if (ch.type !== 'private' || member?.role !== 'owner') {
+      throw new ForbiddenException('Only the owner can remove members from a private channel.');
+    }
+    const target = await this.memberRepo.findOne({ where: { channelId, userId: targetUserId } });
+    if (!target) throw new NotFoundException('Member not found.');
+    if (target.role === 'owner') throw new BadRequestException('The channel owner cannot be removed.');
+    await this.memberRepo.delete(target.id);
+    await this.gateway.recheck(targetUserId);
+    this.gateway.sendToUser(targetUserId, 'team_chat:channel', { action: 'removed', channelId });
+    await this.notifyChannelMembers(channelId, 'members');
+    return { ok: true };
+  }
+
   async addMembers(companyId: string, channelId: string, userId: string, userIds: string[]) {
-    const { ch } = await this.assertAccess(companyId, channelId, userId);
+    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
     if (ch.type === 'dm') {
       // Anyone added would be able to read everything the two already wrote.
       throw new BadRequestException('A direct message is between two people. Create a private channel instead.');
     }
+    if (ch.isArchived) throw new BadRequestException('Restore this channel before adding members.');
+    if (ch.type === 'private' && member?.role !== 'owner') throw new ForbiddenException('Only the owner can invite members to a private channel.');
     const colleagues = await this.onlyColleagues(companyId, userIds);
     const existing = await this.memberRepo.find({ where: { channelId } });
     const existingSet = new Set(existing.map((m) => m.userId));
@@ -356,6 +448,7 @@ export class TeamChatService implements OnModuleInit {
         this.gateway.sendToUser(uid, 'team_chat:channel', { action: 'added', channelId: ch.id });
       }
     }
+    await this.notifyChannelMembers(channelId, 'members');
     return { ok: true, added: toAdd.length };
   }
 
@@ -363,7 +456,7 @@ export class TeamChatService implements OnModuleInit {
     companyId: string,
     channelId: string,
     userId: string,
-    opts?: { parentId?: string; search?: string; before?: string },
+    opts?: { parentId?: string; search?: string; before?: string; pinnedOnly?: boolean; filesOnly?: boolean; messageId?: string },
   ) {
     const { member } = await this.assertAccess(companyId, channelId, userId);
 
@@ -377,6 +470,7 @@ export class TeamChatService implements OnModuleInit {
     }
 
     if (opts?.parentId && !isUuid(opts.parentId)) return [];
+    if (opts?.messageId && !isUuid(opts.messageId)) return [];
     const qb = this.messageRepo
       .createQueryBuilder('m')
       .where('m.channelId = :channelId', { channelId })
@@ -384,12 +478,18 @@ export class TeamChatService implements OnModuleInit {
 
     if (opts?.parentId) {
       qb.andWhere('m.parentId = :parentId', { parentId: opts.parentId });
-    } else {
+    } else if (!opts?.search?.trim() && !opts?.pinnedOnly && !opts?.filesOnly && !opts?.messageId) {
       qb.andWhere('m.parentId IS NULL');
     }
 
+    if (opts?.pinnedOnly) qb.andWhere('m.isPinned = true');
+    if (opts?.filesOnly) qb.andWhere("m.attachments IS NOT NULL AND m.attachments != '[]'");
+    if (opts?.messageId) qb.andWhere('m.id = :messageId', { messageId: opts.messageId });
+
     if (opts?.search?.trim()) {
-      qb.andWhere('LOWER(m.content) LIKE :q', { q: `%${opts.search.trim().toLowerCase()}%` });
+      qb.andWhere(new Brackets((search) => {
+        search.where('LOWER(m.content) LIKE :q').orWhere('LOWER(m.senderName) LIKE :q');
+      }), { q: `%${opts.search.trim().toLowerCase()}%` });
     }
 
     const before = opts?.before ? new Date(opts.before) : null;
@@ -428,6 +528,7 @@ export class TeamChatService implements OnModuleInit {
     body: { content?: string; parentId?: string | null; attachments?: ChatAttachment[] },
   ) {
     const { ch, member } = await this.assertAccess(companyId, channelId, user.id);
+    if (ch.isArchived) throw new BadRequestException('This channel is archived. Restore it to send messages.');
     if (ch.type === 'dm' && ch.dmKey) {
       const peer = ch.dmKey.split(':').find((id) => id !== user.id);
       if (peer && !(await this.onlyColleagues(companyId, [peer])).length) {
