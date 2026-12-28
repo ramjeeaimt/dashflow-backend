@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { Client } from '../clients/client.entity';
@@ -76,8 +76,16 @@ export class ProjectsService {
     return this.clientRepository.find({ where: { companyId } });
   }
 
+  private async checkClient(clientId?: string, companyId?: string) {
+    if (!clientId) return;
+    if (!companyId || !(await this.clientRepository.findOne({
+      where: { id: clientId, companyId }, select: ['id'],
+    }))) throw new NotFoundException('Client not found');
+  }
+
   // Projects
   async createProject(data: Partial<Project>): Promise<Project> {
+    await this.checkClient(data.clientId, data.companyId);
     // Sanitize dates: convert empty strings to null/undefined
     if ((data as any).assigningDate === '' || (typeof data.assigningDate === 'string' && (data.assigningDate as string).trim() === '')) {
       data.assigningDate = undefined;
@@ -154,10 +162,9 @@ export class ProjectsService {
   }
 
   async findAllProjects(companyId: string, includeInactive = false): Promise<any[]> {
-    const projects = await this.projectRepository.find({
-      where: { companyId },
-      relations: ['client'],
-    });
+    const projects = await this.projectsWithClient()
+      .where('project.companyId = :companyId', { companyId })
+      .getMany();
 
     const visible = includeInactive ? projects : projects.filter(isActiveProject);
 
@@ -170,11 +177,13 @@ export class ProjectsService {
       .sort(compareByAttention);
   }
 
+  private projectsWithClient() {
+    return this.projectRepository.createQueryBuilder('project')
+      .leftJoinAndSelect('project.client', 'client', 'client.companyId = project.companyId');
+  }
+
   async findOneProject(id: string): Promise<Project | null> {
-    return this.projectRepository.findOne({
-      where: { id },
-      relations: ['client'],
-    });
+    return this.projectsWithClient().where('project.id = :id', { id }).getOne();
   }
 
 
@@ -290,6 +299,7 @@ export class ProjectsService {
 
       // Fetch old project to compare changes
       const oldProject = await this.findOneProject(id);
+      await this.checkClient(updateData.clientId, oldProject?.companyId);
       const updatedFields: { field: string; oldValue: any; newValue: any }[] = [];
 
       if (oldProject) {

@@ -10,6 +10,7 @@ import {
   UseGuards,
   Request,
   NotFoundException,
+  ForbiddenException,
   ParseUUIDPipe,
 } from '@nestjs/common';
 import { companyIdOf, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
@@ -63,13 +64,13 @@ export class ProjectsController {
     const isSuperAdmin = isPlatformAdmin(user);
     const finalCompanyId = (isSuperAdmin && companyId) || companyIdOf(user);
     if (!finalCompanyId) return [];
-    const actor = await this.tasksService.resolveActor(user);
     const fullAccess = isCompanyAdmin(user) || this.tasksService.canManageProjects(user);
     const projects = await this.projectsService.findAllProjects(
       finalCompanyId,
       fullAccess && (includeInactive === 'true' || includeInactive === '1'),
     );
     if (fullAccess) return projects;
+    const actor = await this.tasksService.resolveActor(user);
     if (!actor.employeeId) return [];
     const allowedIds = new Set(
       await this.tasksService.projectIdsForEmployee(actor.employeeId, finalCompanyId),
@@ -129,10 +130,11 @@ export class ProjectsController {
   @CheckAbilities({ action: Action.Read, subject: 'project' })
   async findOneProject(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     await this.assertOwnProject(id, req.user);
-    const actor = await this.tasksService.resolveActor(req.user);
     const fullAccess = isCompanyAdmin(req.user) || this.tasksService.canManageProjects(req.user);
-    if (!fullAccess && !(await this.tasksService.projectIdsForEmployee(actor.employeeId, actor.companyId)).includes(id)) {
-      throw new NotFoundException('Project not found');
+    if (!fullAccess) {
+      const actor = await this.tasksService.resolveActor(req.user);
+      const ids = await this.tasksService.projectIdsForEmployee(actor.employeeId, actor.companyId);
+      if (!ids.includes(id)) throw new NotFoundException('Project not found');
     }
     const project = await this.projectsService.findOneProjectDetailed(id);
     return fullAccess || !project ? project : this.employeeProject(project);
@@ -143,7 +145,7 @@ export class ProjectsController {
   async updateProject(@Param('id', ParseUUIDPipe) id: string, @Body() data: any, @Request() req: any) {
     await this.assertOwnProject(id, req.user);
     // A project never moves to another company.
-    const { companyId, company, ...changes } = data || {};
+    const { companyId, company, client, ...changes } = data || {};
     return this.projectsService.updateProject(id, changes);
   }
 
@@ -164,6 +166,9 @@ export class ProjectsController {
   /** New records go into the caller's company; only the platform may name another. */
   private inOwnCompany(data: any, user: any) {
     const requested = isPlatformAdmin(user) ? data?.companyId : null;
-    return { ...data, companyId: requested || companyIdOf(user) };
+    const companyId = requested || companyIdOf(user);
+    if (!companyId) throw new ForbiddenException('No active company.');
+    const { id, company, client, ...fields } = data || {};
+    return { ...fields, companyId };
   }
 }

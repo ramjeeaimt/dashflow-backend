@@ -8,6 +8,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { INACTIVE_PROJECT_STATUSES, isActiveProject } from './projects.service';
+import { companyIdOf } from '../../common/platform';
 import { Task } from './entities/task.entity';
 import { TaskComment } from './entities/task-comment.entity';
 import { TaskActivity } from './entities/task-activity.entity';
@@ -182,7 +183,7 @@ export class TasksService implements OnModuleInit {
     const privileged = roleNames.some((r) => PRIVILEGED_ROLES.has(r)) || canUpdateAny;
 
     let employeeId: string | null = null;
-    const companyId = user?.company?.id;
+    const companyId = companyIdOf(user);
     if (!companyId) throw new ForbiddenException('No active company.');
     if (companyId) {
       // Their record in the workspace they are working in. Someone removed or
@@ -1010,12 +1011,10 @@ export class TasksService implements OnModuleInit {
     return {
       id: e.id,
       userId: e.userId,
-      employeeCode: e.employeeCode,
       avatar: e.avatar,
-      role: e.role,
       status: e.status,
       user: e.user
-        ? { id: e.user.id, firstName: e.user.firstName, lastName: e.user.lastName, email: e.user.email }
+        ? { id: e.user.id, firstName: e.user.firstName, lastName: e.user.lastName }
         : null,
     };
   }
@@ -1027,7 +1026,6 @@ export class TasksService implements OnModuleInit {
       id: p.id,
       name: p.projectName,
       projectName: p.projectName,
-      description: p.description,
       phase: p.phase,
       status: p.status,
       assigningDate: p.assigningDate,
