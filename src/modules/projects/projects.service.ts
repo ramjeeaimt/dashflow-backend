@@ -10,6 +10,22 @@ import { Employee } from '../employees/employee.entity';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const INACTIVE_PROJECT_STATUSES = new Set([
+  'completed',
+  'cancelled',
+  'canceled',
+  'archived',
+  'inactive',
+  'closed',
+]);
+
+/** Returns true when a project is active (not completed/archived/cancelled/inactive). */
+export function isActiveProject(project: { status?: string | null; phase?: string | null }): boolean {
+  const status = String(project?.status || 'active').trim().toLowerCase();
+  const phase = String(project?.phase || '').trim().toLowerCase();
+  return !INACTIVE_PROJECT_STATUSES.has(status) && !INACTIVE_PROJECT_STATUSES.has(phase);
+}
+
 /** Whole days from today until `deadline`; negative once the date has passed. */
 function daysUntil(deadline: Date | string | null | undefined): number | null {
   if (!deadline) return null;
@@ -103,12 +119,14 @@ export class ProjectsService {
     if (project.assignedPeople && project.assignedPeople.length > 0) {
       try {
         const employees = await this.employeeRepository.find({
-          where: { id: In(project.assignedPeople) },
+          where: { id: In(this.normalizeAssigned(project.assignedPeople)), companyId: project.companyId, isDeleted: false },
           relations: ['user']
         });
 
-        const recipientIds = employees.map(emp => emp.userId).filter(Boolean);
-        const recipientEmails = employees.map(emp => emp.user?.email).filter(Boolean);
+        const recipients = employees.filter(e => e.user?.isActive !== false &&
+          !['inactive', 'terminated', 'resigned', 'left'].includes(String(e.status).trim().toLowerCase()));
+        const recipientIds = recipients.map(emp => emp.userId).filter(Boolean);
+        const recipientEmails = recipients.map(emp => emp.user?.email).filter(Boolean);
 
         if (recipientIds.length > 0) {
           await this.notificationsService.send({
@@ -135,17 +153,19 @@ export class ProjectsService {
     return project;
   }
 
-  async findAllProjects(companyId: string): Promise<any[]> {
+  async findAllProjects(companyId: string, includeInactive = false): Promise<any[]> {
     const projects = await this.projectRepository.find({
       where: { companyId },
       relations: ['client'],
     });
 
+    const visible = includeInactive ? projects : projects.filter(isActiveProject);
+
     const directory = await this.buildEmployeeDirectory(
-      projects.flatMap((p) => this.normalizeAssigned(p.assignedPeople)),
+      companyId, visible.flatMap((p) => this.normalizeAssigned(p.assignedPeople)),
     );
 
-    return projects
+    return visible
       .map((project) => this.decorateProject(project, directory))
       .sort(compareByAttention);
   }
@@ -163,7 +183,7 @@ export class ProjectsService {
     if (!project) return null;
 
     const directory = await this.buildEmployeeDirectory(
-      this.normalizeAssigned(project.assignedPeople),
+      project.companyId, this.normalizeAssigned(project.assignedPeople),
     );
     return this.decorateProject(project, directory);
   }
@@ -177,18 +197,20 @@ export class ProjectsService {
     return raw.map((v) => String(v).trim()).filter(Boolean);
   }
 
-  private async buildEmployeeDirectory(ids: string[]): Promise<Map<string, any>> {
+  private async buildEmployeeDirectory(companyId: string, ids: string[]): Promise<Map<string, any>> {
     const directory = new Map<string, any>();
 
     const uuids = [...new Set(ids.filter((id) => UUID_PATTERN.test(id)))];
     if (uuids.length === 0) return directory;
 
     const employees = await this.employeeRepository.find({
-      where: { id: In(uuids) },
+      where: { id: In(uuids), companyId, isDeleted: false },
       relations: ['user', 'designation'],
     });
 
     for (const employee of employees) {
+      if (employee.user?.isActive === false ||
+          ['inactive', 'terminated', 'resigned', 'left'].includes(String(employee.status).trim().toLowerCase())) continue;
       const name = employee.user
         ? `${employee.user.firstName || ''} ${employee.user.lastName || ''}`.trim()
         : '';
@@ -206,9 +228,7 @@ export class ProjectsService {
 
   private decorateProject(project: Project, directory: Map<string, any>): any {
     const assignedPeople = this.normalizeAssigned(project.assignedPeople);
-    const assignedEmployees = assignedPeople.map(
-      (id) => directory.get(id) || { id, name: id, avatar: null, designation: null },
-    );
+    const assignedEmployees = assignedPeople.map(id => directory.get(id)).filter(Boolean);
 
     const totalPayment = Number(project.totalPayment) || 0;
     const paymentReceived = Number(project.paymentReceived) || 0;

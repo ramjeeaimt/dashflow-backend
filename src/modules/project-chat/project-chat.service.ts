@@ -1,3 +1,4 @@
+import { isActiveProject } from '../projects/projects.service';
 import {
   BadRequestException,
   ForbiddenException,
@@ -72,7 +73,7 @@ export class ProjectChatService {
     const ids = this.team(project).filter((id) => /^[0-9a-f-]{36}$/i.test(id));
     if (!ids.length) return [];
     const rows = await this.employees.find({
-      where: { id: In(ids) },
+      where: { id: In(ids), companyId: project.companyId },
       relations: ['user', 'designation'],
     });
     return rows.filter((e) => !hasLeft(e) && e.user?.isActive !== false).map((e) => ({
@@ -88,7 +89,7 @@ export class ProjectChatService {
   /** Projects this person is on (managers: every company project), newest chat first. */
   async myProjects(actor: TaskActor): Promise<any[]> {
     const all = await this.projects.find({ where: { companyId: actor.companyId } });
-    const mine = all.filter((p) => this.isMember(p, actor));
+    const mine = all.filter((p) => isActiveProject(p) && this.isMember(p, actor));
     const out: any[] = [];
     for (const p of mine) {
       const [last, team] = await Promise.all([

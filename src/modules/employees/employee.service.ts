@@ -233,6 +233,10 @@ export class EmployeeService {
       .leftJoinAndSelect('employee.designation', 'designation')
       .leftJoinAndSelect('employee.leaves', 'leaves', "leaves.status = 'APPROVED' AND leaves.startDate <= :today AND leaves.endDate >= :today", { today: new Date(new Date().getTime() + (5.5 * 60 * 60 * 1000)).toISOString().split('T')[0] });
 
+    const includeInactive =
+      filters?.includeInactive === true ||
+      filters?.includeInactive === 'true' ||
+      filters?.includeInactive === '1';
     if (filters?.companyId) {
       console.log(
         '[EmployeeService] Filtering by companyId:',
@@ -268,10 +272,10 @@ export class EmployeeService {
         "REPLACE(REPLACE(REPLACE(LOWER(employee.status), '-', ''), '_', ''), ' ', '') = :status",
         { status: normalizedStatus },
       );
-    } else if (requestedStatus !== 'all' && !filters?.userId) {
+    } else if (requestedStatus !== 'all' && !includeInactive && !filters?.userId) {
       query.andWhere(
         "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(employee.status, 'active')), '-', ''), '_', ''), ' ', '') NOT IN (:...hiddenStatuses)",
-        { hiddenStatuses: ['inactive', 'terminated'] },
+        { hiddenStatuses: ['inactive', 'terminated', 'resigned', 'left'] },
       );
       query.andWhere('(user.id IS NULL OR user.isActive = :userActive)', { userActive: true });
     }

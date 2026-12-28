@@ -21,6 +21,7 @@ import { UserService } from '../users/user.service';
 import { HrContext } from '../hr/hr.common';
 import { AbilityFactory, Action } from '../access-control/ability.factory';
 import { hasLeft, normalizeTaskStatus, TaskActor, TasksService } from '../projects/tasks.service';
+import { isActiveProject } from '../projects/projects.service';
 import { isPlatformAdmin } from '../../common/platform';
 import { subscriptionState } from '../../common/plans';
 
@@ -595,6 +596,7 @@ export class ConnectorsService {
               priority: { type: 'string', enum: ['low', 'medium', 'high', 'urgent'] },
               assigneeId: { type: 'string' },
               projectId: { type: 'string' },
+              parentTaskId: { type: 'string', description: 'Optional parent task UUID to create a subtask' },
               deadline: { type: 'string', description: 'ISO date string YYYY-MM-DD' },
             },
             required: ['title'],
@@ -609,6 +611,7 @@ export class ConnectorsService {
             properties: {
               id: { type: 'string' },
               title: { type: 'string' },
+              description: { type: 'string' },
               status: { type: 'string' },
               priority: { type: 'string', enum: ['low', 'medium', 'high', 'urgent'] },
               assigneeId: { type: 'string' },
@@ -784,17 +787,17 @@ export class ConnectorsService {
         };
       }
       case 'create_task': {
-        const { title, description, status, priority, assigneeId, projectId, deadline } = args;
+        const { title, description, status, priority, assigneeId, projectId, parentTaskId, deadline } = args;
         return this.taskView(
           await this.tasks.createTask(
-            { title, description, status, priority, assigneeId, projectId, deadline },
+            { title, description, status, priority, assigneeId, projectId, parentTaskId, deadline },
             actor,
           ),
         );
       }
       case 'update_task': {
         const changes: Record<string, any> = {};
-        for (const key of ['title', 'status', 'priority', 'assigneeId', 'progress']) {
+        for (const key of ['title', 'description', 'status', 'priority', 'assigneeId', 'progress']) {
           if (args[key] !== undefined) changes[key] = args[key];
         }
         return this.taskView(await this.tasks.updateTask(String(args.id), changes, actor));
@@ -804,8 +807,9 @@ export class ConnectorsService {
           ? null
           : new Set(await this.tasks.projectIdsForEmployee(actor.employeeId, companyId));
         const projects = await this.projectRepo.find({ where: { companyId }, order: { createdAt: 'DESC' } });
+        const includeInactive = Boolean(args?.includeInactive);
         return projects
-          .filter((p) => !mine || mine.has(p.id))
+          .filter((p) => (includeInactive || isActiveProject(p)) && (!mine || mine.has(p.id)))
           .slice(0, limit)
           .map((p) => ({
             id: p.id,

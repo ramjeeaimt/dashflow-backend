@@ -150,7 +150,9 @@ export class EmployeeController {
   @Post('sync-roles')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
   async syncRoles(@Body('companyId') companyId: string, @Request() req: any) {
-    return this.employeeService.fixEmployeeRoles((isPlatformAdmin(req.user) ? companyId : companyIdOf(req.user)) || undefined);
+    const scope = isPlatformAdmin(req.user) ? companyId : companyIdOf(req.user);
+    if (!scope && !isPlatformAdmin(req.user)) throw new ForbiddenException('No active company.');
+    return this.employeeService.fixEmployeeRoles(scope || undefined);
   }
 
   @Post('bulk-managers')
@@ -179,8 +181,8 @@ export class EmployeeController {
   @CheckAbilities({ action: Action.Read, subject: 'employee' })
   async getCount(@Query('companyId') companyId?: string, @Request() req?: any) {
     const user = req?.user;
-    const isSuperAdmin = user && ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const finalCompanyId = (!isSuperAdmin && user?.company?.id) ? user.company.id : companyId;
+    const finalCompanyId = (isPlatformAdmin(user) && companyId) || companyIdOf(user);
+    if (!finalCompanyId) throw new ForbiddenException('No active company.');
     const count = await this.employeeService.count(finalCompanyId);
     const active = finalCompanyId ? await this.employeeService.countActiveByCompany(finalCompanyId) : count;
     const former = Math.max(0, count - active);
@@ -191,8 +193,8 @@ export class EmployeeController {
   @CheckAbilities({ action: Action.Read, subject: 'employee' })
   async getLastCode(@Query('companyId') companyId?: string, @Request() req?: any) {
     const user = req?.user;
-    const isSuperAdmin = user && ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const finalCompanyId = (!isSuperAdmin && user?.company?.id) ? user.company.id : companyId;
+    const finalCompanyId = (isPlatformAdmin(user) && companyId) || companyIdOf(user);
+    if (!finalCompanyId) throw new ForbiddenException('No active company.');
     return this.employeeService.getLastEmployeeCode(finalCompanyId);
   }
 
@@ -210,8 +212,10 @@ export class EmployeeController {
     }
 
     // Force filtering by logged-in user's active company
-    if (!isSuperAdmin && user?.company?.id) {
-      query.companyId = user.company.id;
+    if (!isSuperAdmin) {
+      const companyId = companyIdOf(user);
+      if (!companyId) throw new ForbiddenException('No active company.');
+      query = { ...query, companyId };
     }
 
     const employees = await this.employeeService.findAll(query);

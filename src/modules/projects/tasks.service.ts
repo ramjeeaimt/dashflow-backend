@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
+import { INACTIVE_PROJECT_STATUSES, isActiveProject } from './projects.service';
 import { Task } from './entities/task.entity';
 import { TaskComment } from './entities/task-comment.entity';
 import { TaskActivity } from './entities/task-activity.entity';
@@ -73,7 +74,7 @@ export const isUuid = (value: any) => typeof value === 'string' && UUID.test(val
 const LEFT_STATUSES = new Set(['inactive', 'terminated', 'resigned', 'left']);
 /** True once a person no longer works in the company their record belongs to. */
 export const hasLeft = (employee: { status?: string; isDeleted?: boolean }) =>
-  !!employee.isDeleted || LEFT_STATUSES.has(String(employee.status || '').toLowerCase());
+  !!employee.isDeleted || LEFT_STATUSES.has(String(employee.status || '').trim().toLowerCase());
 
 const PRIORITIES = ['low', 'medium', 'high', 'urgent'];
 
@@ -159,6 +160,10 @@ export class TasksService implements OnModuleInit {
 
   // ---- actor resolution ---------------------------------------------------
 
+  canManageProjects(user: Parameters<AbilityFactory['createForUser']>[0]): boolean {
+    return this.abilityFactory.createForUser(user).can(Action.Update, 'project');
+  }
+
   async resolveActor(user: any): Promise<TaskActor> {
     const roleNames: string[] = (user?.roles || []).map((r: any) =>
       String(r?.name || r).toLowerCase(),
@@ -178,6 +183,7 @@ export class TasksService implements OnModuleInit {
 
     let employeeId: string | null = null;
     const companyId = user?.company?.id;
+    if (!companyId) throw new ForbiddenException('No active company.');
     if (companyId) {
       // Their record in the workspace they are working in. Someone removed or
       // gone from it no longer counts as an assignee or project member there.
@@ -199,12 +205,46 @@ export class TasksService implements OnModuleInit {
 
   // ---- reads --------------------------------------------------------------
 
+  async boardOptions(actor: TaskActor, includeInactive: boolean) {
+    const companyId = actor.companyId;
+    if (!companyId) return { projects: [], employees: [] };
+    const ids = actor.privileged ? null : await this.projectIdsForEmployee(actor.employeeId, companyId);
+    const projects = await this.projectRepository.find({
+      where: ids ? { companyId, id: In(ids) } : { companyId },
+      select: ['id', 'projectName', 'status', 'phase'],
+    });
+    const people = actor.canCreate ? await this.employeeRepository.createQueryBuilder('e')
+      .leftJoin('e.user', 'u')
+      .select(['e.id', 'e.status', 'u.id', 'u.firstName', 'u.lastName'])
+      .where('e.companyId = :companyId AND e.isDeleted = false', { companyId })
+      .andWhere('COALESCE(u.isActive, true) = true')
+      .getMany() : [];
+    return {
+      projects: actor.privileged && includeInactive ? projects : projects.filter(isActiveProject),
+      employees: people.filter(e => !hasLeft(e)).map(e => ({
+        id: e.id, name: [e.user?.firstName, e.user?.lastName].filter(Boolean).join(' ') || 'Unnamed',
+      })),
+    };
+  }
+
   async findTasks(
     actor: TaskActor,
-    filters: { projectId?: string; assigneeId?: string } = {},
+    filters: {
+      projectId?: string;
+      assigneeId?: string;
+      search?: string;
+      status?: string;
+      priority?: string;
+      due?: string;
+      mine?: boolean;
+      group?: string;
+      includeInactive?: boolean;
+    } = {},
   ): Promise<any[]> {
     if (!actor.companyId) return [];
-    for (const id of [filters.projectId, filters.assigneeId]) if (id && !isUuid(id)) return [];
+    if (filters.projectId && !isUuid(filters.projectId)) return [];
+    if (filters.assigneeId && filters.assigneeId !== '__unassigned__' && !isUuid(filters.assigneeId)) return [];
+
     const query = this.taskRepository
       .createQueryBuilder('task')
       .leftJoinAndSelect('task.assignee', 'assignee')
@@ -217,10 +257,70 @@ export class TasksService implements OnModuleInit {
     if (filters.projectId) {
       query.andWhere('task.projectId = :projectId', { projectId: filters.projectId });
     }
-    if (filters.assigneeId) {
+    if (filters.assigneeId === '__unassigned__') {
+      query.andWhere("(task.assigneeId IS NULL AND (task.assigneeIds IS NULL OR task.assigneeIds = ''))");
+    } else if (filters.assigneeId) {
       query.andWhere(
         '(task.assigneeId = :assigneeId OR task.assigneeIds LIKE :assigneeLike)',
         { assigneeId: filters.assigneeId, assigneeLike: `%${filters.assigneeId}%` },
+      );
+    }
+    if (filters.status) {
+      const normalized = normalizeTaskStatus(filters.status);
+      if (normalized) query.andWhere('LOWER(task.status) = :status', { status: normalized });
+    }
+    if (filters.priority) {
+      query.andWhere('LOWER(task.priority) = :priority', {
+        priority: String(filters.priority).trim().toLowerCase(),
+      });
+    }
+    if (filters.search && filters.search.trim()) {
+      const term = `%${filters.search.trim().toLowerCase()}%`;
+      query.andWhere(
+        "(LOWER(task.title) LIKE :term OR LOWER(COALESCE(task.description, '')) LIKE :term OR LOWER(COALESCE(assigneeUser.firstName, '') || ' ' || COALESCE(assigneeUser.lastName, '')) LIKE :term)",
+        { term },
+      );
+    }
+    if (filters.group && filters.group.trim()) {
+      query.andWhere("LOWER(COALESCE(task.tags, '')) LIKE :groupTerm", {
+        groupTerm: `%${filters.group.trim().toLowerCase()}%`,
+      });
+    }
+    if (filters.mine && actor.employeeId) {
+      query.andWhere(
+        '(task.assigneeId = :mineEmpId OR task.assigneeIds LIKE :mineEmpLike)',
+        { mineEmpId: actor.employeeId, mineEmpLike: `%${actor.employeeId}%` },
+      );
+    } else if (filters.mine && !actor.employeeId) {
+      return [];
+    }
+    if (filters.due) {
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const endOfToday = new Date(startOfToday.getTime() + 86_400_000);
+      const endOfWeek = new Date(startOfToday.getTime() + 7 * 86_400_000);
+      if (filters.due === 'overdue') {
+        query.andWhere("task.deadline IS NOT NULL AND task.deadline < :startOfToday AND LOWER(task.status) != 'done'", {
+          startOfToday,
+        });
+      } else if (filters.due === 'today') {
+        query.andWhere('task.deadline >= :startOfToday AND task.deadline < :endOfToday', {
+          startOfToday,
+          endOfToday,
+        });
+      } else if (filters.due === 'week') {
+        query.andWhere('task.deadline >= :startOfToday AND task.deadline < :endOfWeek', {
+          startOfToday,
+          endOfWeek,
+        });
+      } else if (filters.due === 'none') {
+        query.andWhere('task.deadline IS NULL');
+      }
+    }
+    if (!actor.privileged || !filters.includeInactive) {
+      query.andWhere(
+        "(task.projectId IS NULL OR (project.companyId = :companyId AND LOWER(TRIM(COALESCE(project.status, ''))) NOT IN (:...inactive) AND LOWER(TRIM(COALESCE(project.phase, ''))) NOT IN (:...inactive)))",
+        { inactive: [...INACTIVE_PROJECT_STATUSES] },
       );
     }
 
@@ -268,7 +368,7 @@ export class TasksService implements OnModuleInit {
 
     const [subtasks, comments, activity, timeLogs, timerEntries, parent] = await Promise.all([
       this.taskRepository.find({
-        where: { parentTaskId: id },
+        where: { parentTaskId: id, companyId: actor.companyId },
         relations: ['assignee', 'assignee.user'],
         order: { order: 'ASC', createdAt: 'ASC' },
       }),
@@ -282,7 +382,7 @@ export class TasksService implements OnModuleInit {
         order: { startTime: 'DESC' },
       }),
       task.parentTaskId
-        ? this.taskRepository.findOne({ where: { id: task.parentTaskId } })
+        ? this.taskRepository.findOne({ where: { id: task.parentTaskId, companyId: actor.companyId } })
         : Promise.resolve(null),
     ]);
 
@@ -304,13 +404,21 @@ export class TasksService implements OnModuleInit {
         })),
     ].sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
+    let parentTitle = parent?.title || null;
+    if (parent && !actor.privileged) {
+      try { await this.assertCanView(parent, actor); }
+      catch (error) {
+        if (!(error instanceof ForbiddenException)) throw error;
+        parentTitle = null;
+      }
+    }
     const decoratedSubtasks = await this.decorateMany(subtasks, actor);
     const decoratedTask = await this.decorateOne(task, actor, {
       subtaskCount: subtasks.length,
       subtaskDone: subtasks.filter((s) => s.status === 'done').length,
       commentCount: comments.length,
       timeLogged: Math.round(logs.reduce((sum, l: any) => sum + Number(l.hours || 0), 0) * 100) / 100,
-      parentTitle: parent?.title || null,
+      parentTitle,
     });
 
     return {
@@ -355,7 +463,12 @@ export class TasksService implements OnModuleInit {
       actor,
     );
     // A subtask may only hang off a task the actor can see.
-    if (refs.parent) await this.assertCanView(refs.parent, actor);
+    if (refs.parent) {
+      await this.assertCanView(refs.parent, actor);
+      if (data.projectId && data.projectId !== refs.parent.projectId) {
+        throw new BadRequestException('Subtasks must belong to the same project as their parent.');
+      }
+    }
 
     // New tasks land at the top of their column.
     const minOrder = await this.taskRepository
@@ -609,7 +722,7 @@ export class TasksService implements OnModuleInit {
     let frontier = [id];
     while (frontier.length) {
       const children = await this.taskRepository.find({
-        where: { parentTaskId: In(frontier) },
+        where: { parentTaskId: In(frontier), companyId: actor.companyId },
         select: ['id'],
       });
       frontier = children.map((c) => c.id).filter((c) => !ids.includes(c));
@@ -693,23 +806,27 @@ export class TasksService implements OnModuleInit {
 
   // ---- visibility helpers -------------------------------------------------
 
-  /** Projects this person is on the team of. */
+  /** Only explicit team membership grants access to other tasks in a project. */
   async projectIdsForEmployee(
     employeeId: string | null,
     companyId: string,
   ): Promise<string[]> {
     if (!employeeId || !companyId) return [];
-    const projects = await this.projectRepository.find({ where: { companyId } });
-    return projects
-      .filter((p) => {
-        const people = Array.isArray(p.assignedPeople)
-          ? p.assignedPeople
-          : String(p.assignedPeople || '')
-              .replace(/[{}"]/g, '')
-              .split(',');
-        return people.map((x) => String(x).trim()).includes(employeeId);
-      })
-      .map((p) => p.id);
+    const projects = await this.projectRepository.find({
+      where: { companyId }, select: ['id', 'assignedPeople'],
+    });
+    const ids = new Set<string>();
+    for (const p of projects) {
+      const people = Array.isArray(p.assignedPeople)
+        ? p.assignedPeople
+        : String(p.assignedPeople || '')
+            .replace(/[{}"]/g, '')
+            .split(',');
+      if (people.map((x) => String(x).trim()).includes(employeeId)) {
+        ids.add(p.id);
+      }
+    }
+    return [...ids];
   }
 
   /** Loads a task in the actor's company that they are allowed to see, or throws. */
@@ -744,7 +861,8 @@ export class TasksService implements OnModuleInit {
       const project = isUuid(refs.projectId)
         ? await this.projectRepository.findOne({ where: { id: refs.projectId } })
         : null;
-      if (!project || project.companyId !== actor.companyId) {
+      if (!project || project.companyId !== actor.companyId || !isActiveProject(project) ||
+          (!actor.privileged && !(await this.projectIdsForEmployee(actor.employeeId, actor.companyId)).includes(project.id))) {
         throw new BadRequestException('That project was not found.');
       }
     }
@@ -754,12 +872,12 @@ export class TasksService implements OnModuleInit {
     ];
     for (const aid of [...new Set(idsToCheck)]) {
       const emp = isUuid(aid)
-        ? await this.employeeRepository.findOne({ where: { id: aid } })
+        ? await this.employeeRepository.findOne({ where: { id: aid }, relations: ['user'] })
         : null;
       if (!emp || emp.companyId !== actor.companyId) {
         throw new BadRequestException('That assignee was not found.');
       }
-      if (hasLeft(emp)) throw new BadRequestException('That person no longer works here. Pick someone else.');
+      if (hasLeft(emp) || emp.user?.isActive === false) throw new BadRequestException('That person no longer works here. Pick someone else.');
     }
     let parent: Task | null = null;
     if (refs.parentTaskId) {
@@ -798,7 +916,7 @@ export class TasksService implements OnModuleInit {
     const map = new Map<string, Employee>();
     if (!ids.length) return map;
     const rows = await this.employeeRepository.find({
-      where: { id: In(ids) },
+      where: { id: In(ids), companyId: tasks[0].companyId },
       relations: ['user'],
     });
     for (const row of rows) map.set(row.id, row);
@@ -825,6 +943,8 @@ export class TasksService implements OnModuleInit {
     extra: Record<string, any> = {},
     assigneeMap?: Map<string, Employee>,
   ): any {
+    if (task.assignee && task.assignee.companyId !== task.companyId) task = { ...task, assignee: null };
+    if (task.project && task.project.companyId !== task.companyId) task = { ...task, project: null };
     const status = normalizeTaskStatus(task.status) || 'todo';
     const deadline = task.deadline ? new Date(task.deadline) : null;
     const isDone = status === 'done';
@@ -993,7 +1113,7 @@ export class TasksService implements OnModuleInit {
     const ids = [...new Set(employeeIds.filter(Boolean))];
     if (!ids.length) return;
     const emps = await this.employeeRepository.find({
-      where: { id: In(ids) },
+      where: { id: In(ids), companyId: task.companyId },
       relations: ['user'],
     });
     const recipientIds = emps

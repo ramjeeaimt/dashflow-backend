@@ -33,15 +33,38 @@ import { Action } from '../access-control/ability.factory';
 export class TasksController {
   constructor(private readonly tasksService: TasksService) {}
 
+  @Get('board-options')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async boardOptions(@Request() req: any, @Query('includeInactive') inactive: string) {
+    return this.tasksService.boardOptions(await this.tasksService.resolveActor(req.user), inactive === 'true');
+  }
+
   @Get()
   @CheckAbilities({ action: Action.Read, subject: 'task' })
   async list(
     @Query('projectId') projectId: string,
     @Query('assigneeId') assigneeId: string,
+    @Query('search') search: string,
+    @Query('status') status: string,
+    @Query('priority') priority: string,
+    @Query('due') due: string,
+    @Query('mine') mine: string,
+    @Query('group') group: string,
+    @Query('includeInactive') includeInactive: string,
     @Request() req: any,
   ) {
     const actor = await this.tasksService.resolveActor(req.user);
-    return this.tasksService.findTasks(actor, { projectId, assigneeId });
+    return this.tasksService.findTasks(actor, {
+      projectId,
+      assigneeId,
+      search,
+      status,
+      priority,
+      due,
+      mine: mine === 'true' || mine === '1',
+      group,
+      includeInactive: includeInactive === 'true' || includeInactive === '1',
+    });
   }
 
   // The service checks who may create, so managers by role name are included.

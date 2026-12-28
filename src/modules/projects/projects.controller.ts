@@ -12,7 +12,7 @@ import {
   NotFoundException,
   ParseUUIDPipe,
 } from '@nestjs/common';
-import { companyIdOf, isPlatformAdmin } from '../../common/platform';
+import { companyIdOf, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
 import { ProjectsService } from './projects.service';
 import { TasksService } from './tasks.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -39,8 +39,9 @@ export class ProjectsController {
   @CheckAbilities({ action: Action.Read, subject: 'client' })
   findAllClients(@Query('companyId') companyId: string, @Request() req: any) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
+    const isSuperAdmin = isPlatformAdmin(user);
+    const finalCompanyId = (isSuperAdmin && companyId) || companyIdOf(user);
+    if (!finalCompanyId) return [];
     return this.projectsService.findAllClients(finalCompanyId);
   }
 
@@ -53,11 +54,36 @@ export class ProjectsController {
 
   @Get()
   @CheckAbilities({ action: Action.Read, subject: 'project' })
-  findAllProjects(@Query('companyId') companyId: string, @Request() req: any) {
+  async findAllProjects(
+    @Query('companyId') companyId: string,
+    @Query('includeInactive') includeInactive: string,
+    @Request() req: any,
+  ) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
-    return this.projectsService.findAllProjects(finalCompanyId);
+    const isSuperAdmin = isPlatformAdmin(user);
+    const finalCompanyId = (isSuperAdmin && companyId) || companyIdOf(user);
+    if (!finalCompanyId) return [];
+    const actor = await this.tasksService.resolveActor(user);
+    const fullAccess = isCompanyAdmin(user) || this.tasksService.canManageProjects(user);
+    const projects = await this.projectsService.findAllProjects(
+      finalCompanyId,
+      fullAccess && (includeInactive === 'true' || includeInactive === '1'),
+    );
+    if (fullAccess) return projects;
+    if (!actor.employeeId) return [];
+    const allowedIds = new Set(
+      await this.tasksService.projectIdsForEmployee(actor.employeeId, finalCompanyId),
+    );
+    return projects.filter(p => allowedIds.has(p.id)).map(p => this.employeeProject(p));
+  }
+
+  private employeeProject(p: Awaited<ReturnType<ProjectsService['findAllProjects']>>[number]) {
+    const { id, projectName, description, phase, status, assigningDate, deadline,
+      teamSize, daysRemaining, isOverdue, health, derivedStatus } = p;
+    return { limitedView: true, id, projectName, description, phase, status, assigningDate, deadline,
+      teamSize, daysRemaining, isOverdue, health, derivedStatus,
+      assignedEmployees: p.assignedEmployees.map(({ id, name, avatar }: { id: string; name: string; avatar: string }) => ({ id, name, avatar })),
+    };
   }
 
   // Tasks (MUST be before parameterized `:id` routes to avoid swallowing).
@@ -103,7 +129,13 @@ export class ProjectsController {
   @CheckAbilities({ action: Action.Read, subject: 'project' })
   async findOneProject(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     await this.assertOwnProject(id, req.user);
-    return this.projectsService.findOneProjectDetailed(id);
+    const actor = await this.tasksService.resolveActor(req.user);
+    const fullAccess = isCompanyAdmin(req.user) || this.tasksService.canManageProjects(req.user);
+    if (!fullAccess && !(await this.tasksService.projectIdsForEmployee(actor.employeeId, actor.companyId)).includes(id)) {
+      throw new NotFoundException('Project not found');
+    }
+    const project = await this.projectsService.findOneProjectDetailed(id);
+    return fullAccess || !project ? project : this.employeeProject(project);
   }
 
   @Put(':id')
