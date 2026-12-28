@@ -64,7 +64,7 @@ export class ProjectsController {
     const isSuperAdmin = isPlatformAdmin(user);
     const finalCompanyId = (isSuperAdmin && companyId) || companyIdOf(user);
     if (!finalCompanyId) return [];
-    const fullAccess = isCompanyAdmin(user) || this.tasksService.canManageProjects(user);
+    const fullAccess = isSuperAdmin || isCompanyAdmin(user) || this.tasksService.canManageProjects(user);
     const projects = await this.projectsService.findAllProjects(
       finalCompanyId,
       fullAccess && (includeInactive === 'true' || includeInactive === '1'),
@@ -137,7 +137,7 @@ export class ProjectsController {
   @CheckAbilities({ action: Action.Read, subject: 'project' })
   async findOneProject(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     await this.assertOwnProject(id, req.user);
-    const fullAccess = isCompanyAdmin(req.user) || this.tasksService.canManageProjects(req.user);
+    const fullAccess = isPlatformAdmin(req.user) || isCompanyAdmin(req.user) || this.tasksService.canManageProjects(req.user);
     if (!fullAccess) {
       const actor = await this.tasksService.resolveActor(req.user);
       const ids = await this.tasksService.projectIdsForEmployee(actor.employeeId, actor.companyId);
