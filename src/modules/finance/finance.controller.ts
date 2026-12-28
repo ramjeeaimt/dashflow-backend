@@ -130,12 +130,27 @@ export class FinanceController {
   findAllExpenses(
     @Query('companyId') companyId: string,
     @Query('currency') currency?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('type') type?: string,
+    @Query('category') category?: string,
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
     @Request() req?: any
   ) {
     const user = req.user;
     const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
-    return this.financeService.findAllExpenses(finalCompanyId, currency);
+    return this.financeService.findAllExpenses(finalCompanyId, currency, {
+      startDate,
+      endDate,
+      type,
+      category,
+      search,
+      page: page ? Number(page) : undefined,
+      limit: limit ? Number(limit) : undefined,
+    });
   }
 
   @Patch('expenses/:id')
@@ -221,12 +236,14 @@ export class FinanceController {
     @Query('month') month?: number,
     @Query('year') year?: number,
     @Query('currency') currency?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
     @Request() req?: any
   ) {
     const user = req.user;
     const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
-    return this.financeService.getFinancialSummary(finalCompanyId, month, year, currency);
+    return this.financeService.getFinancialSummary(finalCompanyId, month, year, currency, startDate, endDate);
   }
 
   /** Salaries held back (final month after exit, joining security, manual). */

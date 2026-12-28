@@ -1491,12 +1491,61 @@ export class FinanceService {
     return updated;
   }
 
-  async findAllExpenses(companyId: string, targetCurrency: string = 'INR'): Promise<any[]> {
-    const expenses = await this.expenseRepository.find({
-      where: { companyId },
-      relations: ['employee', 'employee.user'],
-      order: { date: 'DESC' }
-    });
+  async findAllExpenses(
+    companyId: string,
+    targetCurrency: string = 'INR',
+    filters: {
+      startDate?: string;
+      endDate?: string;
+      type?: string;
+      category?: string;
+      search?: string;
+      page?: number;
+      limit?: number;
+    } = {},
+  ): Promise<any[]> {
+    const qb = this.expenseRepository
+      .createQueryBuilder('expense')
+      .leftJoinAndSelect('expense.employee', 'employee')
+      .leftJoinAndSelect('employee.user', 'user')
+      .where('expense.companyId = :companyId', { companyId })
+      .orderBy('expense.date', 'DESC');
+
+    if (filters.startDate) {
+      qb.andWhere('expense.date >= :startDate', { startDate: filters.startDate });
+    }
+    if (filters.endDate) {
+      qb.andWhere('expense.date <= :endDate', { endDate: filters.endDate });
+    }
+    if (filters.type) {
+      const t = String(filters.type).trim().toLowerCase();
+      if (t === 'income' || t === 'credit') {
+        qb.andWhere("LOWER(expense.type) IN ('income', 'credit')");
+      } else if (t === 'expense' || t === 'debit') {
+        qb.andWhere("LOWER(expense.type) IN ('expense', 'debit')");
+      } else {
+        qb.andWhere('LOWER(expense.type) = :type', { type: t });
+      }
+    }
+    if (filters.category) {
+      qb.andWhere('LOWER(COALESCE(expense.category, \'\')) = :category', {
+        category: String(filters.category).trim().toLowerCase(),
+      });
+    }
+    if (filters.search && filters.search.trim()) {
+      const term = `%${filters.search.trim().toLowerCase()}%`;
+      qb.andWhere(
+        "(LOWER(COALESCE(expense.title, '')) LIKE :term OR LOWER(COALESCE(expense.description, '')) LIKE :term OR LOWER(COALESCE(expense.category, '')) LIKE :term)",
+        { term },
+      );
+    }
+    if (filters.page && filters.limit) {
+      const safePage = Math.max(1, Number(filters.page));
+      const safeLimit = Math.min(200, Math.max(1, Number(filters.limit)));
+      qb.skip((safePage - 1) * safeLimit).take(safeLimit);
+    }
+
+    const expenses = await qb.getMany();
 
     return expenses.map(e => {
       const amount = Number(e.amount);
@@ -1574,7 +1623,14 @@ export class FinanceService {
   }
 
   // turnover & summary
-  async getFinancialSummary(companyId: string, month?: number, year?: number, targetCurrency: string = 'INR') {
+  async getFinancialSummary(
+    companyId: string,
+    month?: number,
+    year?: number,
+    targetCurrency: string = 'INR',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const where: any = { companyId };
 
     const [expensesRaw, payrollsRaw] = await Promise.all([
@@ -1585,7 +1641,19 @@ export class FinanceService {
     let expenses = expensesRaw;
     let payrolls = payrollsRaw;
 
-    if (month || year) {
+    if (startDate || endDate) {
+      const startTs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : -Infinity;
+      const endTs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : Infinity;
+      expenses = expenses.filter(e => {
+        const ts = new Date(e.date).getTime();
+        return ts >= startTs && ts <= endTs;
+      });
+      payrolls = payrolls.filter(p => {
+        const pStart = new Date(Number(p.year), Number(p.month) - 1, 1).getTime();
+        const pEnd = new Date(Number(p.year), Number(p.month), 0, 23, 59, 59, 999).getTime();
+        return pEnd >= startTs && pStart <= endTs;
+      });
+    } else if (month || year) {
       expenses = expenses.filter(e => {
         const d = new Date(e.date);
         const mMatch = month ? (d.getMonth() + 1) === Number(month) : true;
