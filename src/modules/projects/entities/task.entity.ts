@@ -90,6 +90,14 @@ export class Task {
   @Column({ type: 'simple-array', nullable: true })
   assigneeIds: string[];
 
+  // Per-assignee seen and acceptance tracking:
+  // { [employeeId]: { seenAt: string | null, acceptance: 'pending' | 'accepted' | 'declined', respondedAt: string | null } }
+  @Column({ type: 'jsonb', nullable: true })
+  assigneeStatuses: Record<
+    string,
+    { seenAt: string | null; acceptance: 'pending' | 'accepted' | 'declined'; respondedAt: string | null }
+  > | null;
+
   // Last time the repeating alarm was sent, and who it was sent to.
   // Cleared when the task is finished, reassigned, or no longer due.
   @Column({ type: 'timestamp', nullable: true })

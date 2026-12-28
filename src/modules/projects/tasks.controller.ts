@@ -81,6 +81,18 @@ export class TasksController {
     return this.tasksService.moveTask(id, body?.status, body?.order ?? 0, actor);
   }
 
+  // Assignee response: accept or decline a task (initially pending).
+  @Patch(':id/respond')
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
+  async respond(
+    @Param('id') id: string,
+    @Body() body: { acceptance: string },
+    @Request() req: any,
+  ) {
+    const actor = await this.tasksService.resolveActor(req.user);
+    return this.tasksService.respondToTask(id, body?.acceptance, actor);
+  }
+
   @Delete(':id')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
   async remove(@Param('id') id: string, @Request() req: any) {

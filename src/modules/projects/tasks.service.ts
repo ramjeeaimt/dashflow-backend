@@ -149,8 +149,11 @@ export class TasksService implements OnModuleInit {
       await this.taskRepository.query(
         'ALTER TABLE "task" ADD COLUMN IF NOT EXISTS "assigneeIds" text;',
       );
+      await this.taskRepository.query(
+        'ALTER TABLE "task" ADD COLUMN IF NOT EXISTS "assigneeStatuses" jsonb;',
+      );
     } catch (err) {
-      console.error('[TasksService] Failed to ensure assigneeIds column:', err?.message);
+      console.error('[TasksService] Failed to ensure task columns:', err?.message);
     }
   }
 
@@ -244,6 +247,24 @@ export class TasksService implements OnModuleInit {
 
   async getTaskDetail(id: string, actor: TaskActor): Promise<any> {
     const task = await this.loadVisible(id, actor, ['assignee', 'assignee.user', 'project']);
+
+    // Automatically mark the task as seen when an assignee opens it.
+    if (actor.employeeId && this.taskAssigneeIds(task).includes(actor.employeeId)) {
+      const statuses = { ...(task.assigneeStatuses || {}) };
+      const existing = statuses[actor.employeeId] || {
+        seenAt: null,
+        acceptance: 'pending' as const,
+        respondedAt: null,
+      };
+      if (!existing.seenAt) {
+        statuses[actor.employeeId] = {
+          ...existing,
+          seenAt: new Date().toISOString(),
+        };
+        task.assigneeStatuses = statuses;
+        await this.taskRepository.update(task.id, { assigneeStatuses: statuses });
+      }
+    }
 
     const [subtasks, comments, activity, timeLogs, timerEntries, parent] = await Promise.all([
       this.taskRepository.find({
@@ -537,6 +558,43 @@ export class TasksService implements OnModuleInit {
     return this.updateTask(id, { status, order }, actor);
   }
 
+  /** Record whether an assignee accepted or declined a task (starts as 'pending'). */
+  async respondToTask(
+    id: string,
+    rawAcceptance: string,
+    actor: TaskActor,
+  ): Promise<any> {
+    const acceptance = String(rawAcceptance || '').trim().toLowerCase();
+    if (acceptance !== 'accepted' && acceptance !== 'declined' && acceptance !== 'pending') {
+      throw new BadRequestException('Acceptance must be "accepted", "declined", or "pending".');
+    }
+    const task = await this.loadVisible(id, actor);
+    const empId = actor.employeeId;
+    if (!empId || !this.taskAssigneeIds(task).includes(empId)) {
+      throw new ForbiddenException('Only an assignee can accept or decline this task.');
+    }
+
+    const now = new Date().toISOString();
+    const statuses = { ...(task.assigneeStatuses || {}) };
+    const prev = statuses[empId] || { seenAt: null, acceptance: 'pending' as const, respondedAt: null };
+    statuses[empId] = {
+      seenAt: prev.seenAt || now,
+      acceptance: acceptance as 'pending' | 'accepted' | 'declined',
+      respondedAt: acceptance === 'pending' ? null : now,
+    };
+    await this.taskRepository.update(task.id, { assigneeStatuses: statuses });
+
+    await this.log(
+      id,
+      'updated',
+      actor,
+      acceptance === 'pending' ? 'reset response to pending' : `${acceptance} this task`,
+      { field: 'acceptance', fromValue: prev.acceptance, toValue: acceptance },
+    );
+
+    return this.getTaskDetail(id, actor);
+  }
+
   async deleteTask(id: string, actor: TaskActor): Promise<{ success: boolean }> {
     const task = isUuid(id) ? await this.taskRepository.findOne({ where: { id } }) : null;
     if (!task || task.companyId !== actor.companyId) {
@@ -781,13 +839,20 @@ export class TasksService implements OnModuleInit {
     const isOverdue = !isDone && daysRemaining !== null && daysRemaining < 0;
 
     const assigneeIds = this.taskAssigneeIds(task);
+    const statuses = task.assigneeStatuses || {};
     const assignees = assigneeIds
       .map((id) => assigneeMap?.get(id) || (task.assignee?.id === id ? task.assignee : null))
       .filter((e): e is Employee => !!e)
-      .map((e) => ({
-        ...this.publicAssignee(e),
-        name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() : null,
-      }));
+      .map((e) => {
+        const st = statuses[e.id];
+        return {
+          ...this.publicAssignee(e),
+          name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() : null,
+          seenAt: st?.seenAt || null,
+          acceptance: st?.acceptance || 'pending',
+          respondedAt: st?.respondedAt || null,
+        };
+      });
     const firstAssignee = assignees[0] || this.publicAssignee(task.assignee);
 
     const editable = actor ? this.canEdit(task, actor) : false;
