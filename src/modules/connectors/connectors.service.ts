@@ -4,18 +4,35 @@ import {
   UnauthorizedException,
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { ILike, In, MoreThanOrEqual, Repository } from 'typeorm';
 import { createHash, randomBytes } from 'crypto';
 import { ConnectorToken } from './connector-token.entity';
 import { ConnectorPolicy, ConnectorAuditLog } from './connector-extras.entity';
-import { Task } from '../projects/entities/task.entity';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
 import { Leave } from '../leaves/leave.entity';
 import { Expense } from '../finance/entities/expense.entity';
+import { UserService } from '../users/user.service';
+import { HrContext } from '../hr/hr.common';
+import { AbilityFactory, Action } from '../access-control/ability.factory';
+import { hasLeft, normalizeTaskStatus, TaskActor, TasksService } from '../projects/tasks.service';
+import { isPlatformAdmin } from '../../common/platform';
+import { subscriptionState } from '../../common/plans';
+
+/** The person behind a token, as they stand right now. */
+interface TokenOwner {
+  user: any;
+  actor: TaskActor;
+  scopes: string[];
+}
+
+const MAX_EXPIRY_DAYS = 3650;
+const WRITE_TOOLS = new Set(['create_task', 'update_task']);
 
 export interface ConnectorScopeDef {
   key: string;
@@ -44,8 +61,6 @@ export class ConnectorsService {
     private readonly policyRepo: Repository<ConnectorPolicy>,
     @InjectRepository(ConnectorAuditLog)
     private readonly auditRepo: Repository<ConnectorAuditLog>,
-    @InjectRepository(Task)
-    private readonly taskRepo: Repository<Task>,
     @InjectRepository(Project)
     private readonly projectRepo: Repository<Project>,
     @InjectRepository(Employee)
@@ -56,6 +71,10 @@ export class ConnectorsService {
     private readonly leaveRepo: Repository<Leave>,
     @InjectRepository(Expense)
     private readonly expenseRepo: Repository<Expense>,
+    private readonly users: UserService,
+    private readonly tasks: TasksService,
+    private readonly abilities: AbilityFactory,
+    private readonly hrContext: HrContext,
   ) {}
 
   private hashToken(raw: string): string {
@@ -67,7 +86,83 @@ export class ConnectorsService {
     return [...new Set(scopes.map((s) => String(s).trim()).filter((s) => VALID_SCOPES.has(s)))];
   }
 
+  /** May this person do it for the whole company, not just for their own records? */
+  private canForAll(user: any, action: Action, subject: string): boolean {
+    return this.abilities
+      .createForUser(user)
+      .rulesFor(action, subject)
+      .some((rule) => !rule.inverted && !rule.conditions);
+  }
+
+  /** Which lists show the whole company to this person, as on the app's own screens. */
+  private reach(user: any) {
+    const hr = this.canForAll(user, Action.Update, 'employee');
+    return {
+      hr,
+      attendance: this.hrContext.seesAllRecords(user, 'attendance'),
+      leaves: this.hrContext.seesAllRecords(user, 'leave'),
+      projects: this.canForAll(user, Action.Read, 'project'),
+      finance: this.canForAll(user, Action.Read, 'expense'),
+    };
+  }
+
+  /** The scopes this person may put on a token, described the way they apply to them. */
+  scopesFor(user: any): ConnectorScopeDef[] {
+    const reach = this.reach(user);
+    const createsTasks = this.canForAll(user, Action.Create, 'task');
+    const own: Record<string, string> = {
+      'tasks:write': createsTasks ? '' : 'Update status and progress on tasks you can see',
+      'projects:read': reach.projects ? '' : 'List the projects you are on',
+      'attendance:read': reach.attendance ? '' : "View your own check-in/out records, and your direct team's if you manage one",
+      'leaves:read': reach.leaves ? '' : "View your own leave requests, and your direct team's if you manage one",
+    };
+    return CONNECTOR_SCOPES.filter((s) => s.key !== 'finance:read' || reach.finance).map((s) => ({
+      ...s,
+      description: own[s.key] || s.description,
+    }));
+  }
+
+  private assertMayGrant(user: any, scopes: string[]) {
+    const allowed = new Set(this.scopesFor(user).map((s) => s.key));
+    const denied = scopes.filter((s) => !allowed.has(s));
+    if (denied.length) {
+      throw new ForbiddenException(`Your role does not give you access to: ${denied.join(', ')}.`);
+    }
+  }
+
+  /**
+   * Loads the token's owner fresh, so a token can never do more than its owner
+   * can today and stops when they leave, are deactivated or change company.
+   */
+  private async ownerOf(token: ConnectorToken): Promise<TokenOwner> {
+    const user: any = token.createdByUserId ? await this.users.findById(token.createdByUserId) : null;
+    if (!user || user.isActive === false) {
+      throw new UnauthorizedException('The owner of this token no longer has an active account.');
+    }
+    const company = [user.company, ...(user.companies || [])].find((c) => c?.id === token.companyId);
+    const records = await this.employeeRepo.find({ where: { userId: user.id, companyId: token.companyId } });
+    if (!company || (records.length && records.every(hasLeft))) {
+      throw new UnauthorizedException('The owner of this token no longer works in this company.');
+    }
+    if (company.status === 'blocked' || company.isDeleted) {
+      throw new UnauthorizedException('This workspace has been suspended.');
+    }
+    user.company = company;
+    const allowed = new Set(this.scopesFor(user).map((s) => s.key));
+    return {
+      user,
+      actor: await this.tasks.resolveActor(user),
+      scopes: (token.permissions || []).filter((s) => allowed.has(s)),
+    };
+  }
+
+  /** The scopes that work on this token right now. */
+  async activeScopes(token: ConnectorToken): Promise<string[]> {
+    return (await this.ownerOf(token)).scopes;
+  }
+
   private isCompanyAdminUser(user: any): boolean {
+    if (isPlatformAdmin(user)) return true;
     const names = [
       user?.role?.name,
       user?.role,
@@ -110,7 +205,7 @@ export class ConnectorsService {
     };
   }
 
-  async getPolicy(companyId: string) {
+  async getPolicy(companyId: string, user?: any) {
     let policy = await this.policyRepo.findOne({ where: { companyId } });
     if (!policy) {
       policy = this.policyRepo.create({
@@ -125,6 +220,8 @@ export class ConnectorsService {
       allowEmployeeTokens: policy.allowEmployeeTokens,
       requireAdminApproval: policy.requireAdminApproval,
       defaultDailyLimit: policy.defaultDailyLimit,
+      // Lets the page show admin controls to exactly the people the API accepts.
+      ...(user ? { canManage: this.isCompanyAdminUser(user) } : {}),
     };
   }
 
@@ -155,6 +252,7 @@ export class ConnectorsService {
       allowEmployeeTokens: saved.allowEmployeeTokens,
       requireAdminApproval: saved.requireAdminApproval,
       defaultDailyLimit: saved.defaultDailyLimit,
+      canManage: true,
     };
   }
 
@@ -180,15 +278,17 @@ export class ConnectorsService {
       throw new ForbiddenException('Company administrator has disabled employee token generation.');
     }
 
-    const name = String(body?.name || '').trim();
+    const name = String(body?.name || '').trim().slice(0, 120);
     if (!name) throw new BadRequestException('Token name is required.');
     const permissions = this.sanitizeScopes(body?.permissions);
     if (!permissions.length) throw new BadRequestException('Select at least one permission scope.');
+    this.assertMayGrant(user, permissions);
 
     const rawToken = `df_live_${randomBytes(24).toString('hex')}`;
     const prefix = rawToken.slice(0, 14);
     const tokenHash = this.hashToken(rawToken);
-    const days = body?.expiresInDays && Number(body.expiresInDays) > 0 ? Number(body.expiresInDays) : null;
+    const askedDays = Number(body?.expiresInDays);
+    const days = askedDays > 0 ? Math.min(askedDays, MAX_EXPIRY_DAYS) : null;
     const expiresAt = days ? new Date(Date.now() + days * 86_400_000) : null;
 
     const needsApproval = !isAdmin && policy.requireAdminApproval;
@@ -252,11 +352,37 @@ export class ConnectorsService {
       throw new ForbiddenException('You can only manage your own connector tokens.');
     }
 
-    if (body.name !== undefined && body.name.trim()) existing.name = body.name.trim();
+    if (body.name !== undefined && String(body.name).trim()) {
+      existing.name = String(body.name).trim().slice(0, 120);
+    }
     if (body.permissions !== undefined) {
       const scopes = this.sanitizeScopes(body.permissions);
       if (!scopes.length) throw new BadRequestException('Select at least one permission scope.');
+      if (existing.createdByUserId === user?.id) this.assertMayGrant(user, scopes);
+      const added = scopes.filter((s) => !(existing.permissions || []).includes(s));
       existing.permissions = scopes;
+      // The admin approved the old list. Adding to it needs a new approval;
+      // removing from it does not.
+      if (
+        added.length &&
+        !isAdmin &&
+        existing.approvalStatus === 'approved' &&
+        (await this.getPolicy(companyId)).requireAdminApproval
+      ) {
+        existing.approvalStatus = 'pending';
+        existing.approvedByUserId = null;
+        existing.isActive = false;
+        await this.recordAudit({
+          companyId,
+          tokenId: existing.id,
+          tokenName: existing.name,
+          actorUserId: user?.id || null,
+          actorName: this.getUserDisplayName(user),
+          toolName: 'token.scopes',
+          summary: `${this.getUserDisplayName(user)} asked to add ${added.join(', ')} to token "${existing.name}" (pending admin approval)`,
+          status: 'success',
+        });
+      }
     }
 
     if (body.approvalStatus !== undefined) {
@@ -285,7 +411,7 @@ export class ConnectorsService {
     }
 
     if (body.isActive !== undefined) {
-      if (!isAdmin && existing.approvalStatus !== 'approved') {
+      if (body.isActive && existing.approvalStatus !== 'approved') {
         throw new ForbiddenException('Pending or rejected tokens cannot be activated until approved by an admin.');
       }
       existing.isActive = Boolean(body.isActive);
@@ -374,34 +500,49 @@ export class ConnectorsService {
     }
 
     const today = this.todayDateStr();
-    const currentToday = token.lastUsageDate === today ? token.todayUsageCount || 0 : 0;
-    if (token.dailyLimit > 0 && currentToday >= token.dailyLimit) {
-      await this.recordAudit({
-        companyId: token.companyId,
-        tokenId: token.id,
-        tokenName: token.name,
-        actorUserId: token.createdByUserId,
-        actorName: token.createdByName,
-        toolName: 'rate_limit',
-        summary: `Blocked "${token.name}" (${token.createdByName || 'User'}) — daily limit ${token.dailyLimit} reached`,
-        status: 'rate_limited',
-      });
-      throw new UnauthorizedException(`Daily request limit (${token.dailyLimit}) reached for this token.`);
-    }
-
-    token.todayUsageCount = currentToday + 1;
-    token.totalUsageCount = (token.totalUsageCount || 0) + 1;
-    token.lastUsageDate = today;
-    token.lastUsedAt = new Date();
-    void this.tokenRepo.update(
-      { id: token.id },
-      {
-        todayUsageCount: token.todayUsageCount,
-        totalUsageCount: token.totalUsageCount,
+    // Count and check in one statement, so parallel requests cannot slip past the limit.
+    const counted = await this.tokenRepo
+      .createQueryBuilder()
+      .update(ConnectorToken)
+      .set({
+        todayUsageCount: () => `CASE WHEN "lastUsageDate" = :today THEN "todayUsageCount" + 1 ELSE 1 END`,
+        totalUsageCount: () => `"totalUsageCount" + 1`,
         lastUsageDate: today,
-        lastUsedAt: token.lastUsedAt,
-      },
-    );
+        lastUsedAt: new Date(),
+      })
+      .where('id = :id', { id: token.id })
+      .andWhere(
+        `("dailyLimit" <= 0 OR "lastUsageDate" IS NULL OR "lastUsageDate" <> :today OR "todayUsageCount" < "dailyLimit")`,
+      )
+      .setParameter('today', today)
+      .execute();
+
+    if (!counted.affected) {
+      // One line a day is enough; a retrying client would otherwise flood the log.
+      const noted = await this.auditRepo.count({
+        where: {
+          tokenId: token.id,
+          status: 'rate_limited',
+          createdAt: MoreThanOrEqual(new Date(`${today}T00:00:00Z`)),
+        },
+      });
+      if (!noted) {
+        await this.recordAudit({
+          companyId: token.companyId,
+          tokenId: token.id,
+          tokenName: token.name,
+          actorUserId: token.createdByUserId,
+          actorName: token.createdByName,
+          toolName: 'rate_limit',
+          summary: `Blocked "${token.name}" (${token.createdByName || 'User'}) — daily limit ${token.dailyLimit} reached`,
+          status: 'rate_limited',
+        });
+      }
+      throw new HttpException(
+        `Daily request limit (${token.dailyLimit}) reached for this token.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
     return token;
   }
 
@@ -500,7 +641,7 @@ export class ConnectorsService {
     if (has('attendance:read')) {
       tools.push({
         name: 'list_attendance',
-        description: 'List recent attendance records for the company.',
+        description: 'List the recent attendance records the token owner may see.',
         scope: 'attendance:read',
         inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
       });
@@ -509,7 +650,7 @@ export class ConnectorsService {
     if (has('leaves:read')) {
       tools.push({
         name: 'list_leaves',
-        description: 'List recent leave requests for the company.',
+        description: 'List the recent leave requests the token owner may see.',
         scope: 'leaves:read',
         inputSchema: { type: 'object', properties: { status: { type: 'string' }, limit: { type: 'number' } } },
       });
@@ -528,7 +669,8 @@ export class ConnectorsService {
   }
 
   async executeMcpTool(token: ConnectorToken, toolName: string, args: Record<string, any> = {}) {
-    const allowed = this.getMcpToolsForPermissions(token.permissions || []);
+    const owner = await this.ownerOf(token);
+    const allowed = this.getMcpToolsForPermissions(owner.scopes);
     const tool = allowed.find((t) => t.name === toolName);
     if (!tool) {
       await this.recordAudit({
@@ -537,7 +679,7 @@ export class ConnectorsService {
         tokenName: token.name,
         actorUserId: token.createdByUserId,
         actorName: token.createdByName,
-        toolName,
+        toolName: String(toolName).slice(0, 80),
         summary: `Denied "${toolName}" for ${token.createdByName || 'User'} via "${token.name}" (missing scope)`,
         status: 'error',
       });
@@ -545,7 +687,10 @@ export class ConnectorsService {
     }
 
     try {
-      const result: any = await this.runMcpTool(token, toolName, args);
+      if (WRITE_TOOLS.has(toolName) && !isPlatformAdmin(owner.user) && subscriptionState(owner.user.company).locked) {
+        throw new ForbiddenException('The subscription has ended, so this workspace is read-only.');
+      }
+      const result: any = await this.runMcpTool(token, owner, toolName, args || {});
       const actor = token.createdByName || 'User';
       let summary = `${actor} ran ${toolName} via "${token.name}"`;
       if (toolName === 'create_task' && result?.title) {
@@ -579,83 +724,123 @@ export class ConnectorsService {
     }
   }
 
-  private async runMcpTool(token: ConnectorToken, toolName: string, args: Record<string, any> = {}) {
+  /** The task fields a connected tool gets. */
+  private taskView(t: any) {
+    return {
+      id: t.id,
+      title: t.title,
+      description: t.description || null,
+      status: t.status,
+      priority: t.priority,
+      progress: t.progress,
+      assigneeId: t.assigneeId,
+      assigneeName: t.assigneeName ?? null,
+      projectId: t.projectId,
+      projectName: t.projectName ?? null,
+      deadline: t.deadline,
+      canEdit: t.canEdit,
+    };
+  }
+
+  private async runMcpTool(
+    token: ConnectorToken,
+    owner: TokenOwner,
+    toolName: string,
+    args: Record<string, any>,
+  ) {
     const companyId = token.companyId;
-    const limit = Math.min(100, Math.max(1, Number(args?.limit) || 30));
+    const { actor } = owner;
+    const reach = this.reach(owner.user);
+    const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
 
     switch (toolName) {
       case 'list_tasks': {
-        const where: any = { companyId };
-        if (args.status) where.status = String(args.status).trim().toLowerCase();
-        if (args.assigneeId) where.assigneeId = String(args.assigneeId);
-        if (args.projectId) where.projectId = String(args.projectId);
-        if (args.priority) where.priority = String(args.priority);
-        const rows = await this.taskRepo.find({ where, order: { createdAt: 'DESC' }, take: limit });
-        return rows.map((t) => ({
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          priority: t.priority,
-          progress: t.progress,
-          assigneeId: t.assigneeId,
-          projectId: t.projectId,
-          deadline: t.deadline,
-        }));
+        const rows = await this.tasks.findTasks(actor, {
+          projectId: args.projectId ? String(args.projectId) : undefined,
+          assigneeId: args.assigneeId ? String(args.assigneeId) : undefined,
+        });
+        const status = args.status ? normalizeTaskStatus(args.status) : null;
+        const priority = args.priority ? String(args.priority).toLowerCase() : null;
+        return rows
+          .filter((t) => (!status || t.status === status) && (!priority || t.priority === priority))
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          .slice(0, limit)
+          .map((t) => this.taskView(t));
       }
       case 'get_task': {
-        const task = await this.taskRepo.findOne({ where: { id: String(args.id), companyId } });
-        if (!task) throw new NotFoundException('Task not found.');
-        return task;
+        const task = await this.tasks.getTaskDetail(String(args.id), actor);
+        return {
+          ...this.taskView(task),
+          startDate: task.startDate,
+          estimatedHours: task.estimatedHours,
+          tags: task.tags,
+          createdByName: task.createdByName,
+          subtasks: task.subtasks.map((t: any) => this.taskView(t)),
+          comments: task.comments.map((c: any) => ({
+            author: c.authorName,
+            content: c.content,
+            createdAt: c.createdAt,
+          })),
+        };
       }
       case 'create_task': {
-        const status = String(args.status || 'todo').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-') || 'todo';
-        const entity = this.taskRepo.create({
-          companyId,
-          title: String(args.title || '').trim(),
-          description: args.description ? String(args.description) : undefined,
-          status,
-          priority: args.priority || 'medium',
-          assigneeId: args.assigneeId || undefined,
-          projectId: args.projectId || undefined,
-          deadline: args.deadline ? new Date(args.deadline) : undefined,
-          progress: status === 'done' ? 100 : 0,
-          createdById: token.createdByUserId || undefined,
-        });
-        return this.taskRepo.save(entity);
+        const { title, description, status, priority, assigneeId, projectId, deadline } = args;
+        return this.taskView(
+          await this.tasks.createTask(
+            { title, description, status, priority, assigneeId, projectId, deadline },
+            actor,
+          ),
+        );
       }
       case 'update_task': {
-        const task = await this.taskRepo.findOne({ where: { id: String(args.id), companyId } });
-        if (!task) throw new NotFoundException('Task not found.');
-        if (args.title !== undefined) task.title = String(args.title).trim();
-        if (args.status !== undefined) {
-          task.status = String(args.status).trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-') || task.status;
-          if (task.status === 'done') task.progress = 100;
+        const changes: Record<string, any> = {};
+        for (const key of ['title', 'status', 'priority', 'assigneeId', 'progress']) {
+          if (args[key] !== undefined) changes[key] = args[key];
         }
-        if (args.priority !== undefined) task.priority = String(args.priority);
-        if (args.assigneeId !== undefined) task.assigneeId = args.assigneeId || null;
-        if (args.progress !== undefined) task.progress = Math.min(100, Math.max(0, Number(args.progress) || 0));
-        return this.taskRepo.save(task);
+        return this.taskView(await this.tasks.updateTask(String(args.id), changes, actor));
       }
       case 'list_projects': {
-        return this.projectRepo.find({ where: { companyId }, order: { createdAt: 'DESC' }, take: limit });
+        const mine = reach.projects
+          ? null
+          : new Set(await this.tasks.projectIdsForEmployee(actor.employeeId, companyId));
+        const projects = await this.projectRepo.find({ where: { companyId }, order: { createdAt: 'DESC' } });
+        return projects
+          .filter((p) => !mine || mine.has(p.id))
+          .slice(0, limit)
+          .map((p) => ({
+            id: p.id,
+            name: p.projectName,
+            description: p.description,
+            clientName: p.clientName,
+            phase: p.phase,
+            status: p.status,
+            assigningDate: p.assigningDate,
+            deadline: p.deadline,
+            // Money only for people who see the Projects page itself.
+            ...(reach.projects ? { totalPayment: p.totalPayment, paymentReceived: p.paymentReceived } : {}),
+          }));
       }
       case 'list_employees': {
         const emps = await this.employeeRepo.find({
-          where: { companyId },
+          where: { companyId, isDeleted: false },
           relations: ['user', 'designation'],
-          take: limit,
+          order: { createdAt: 'ASC' },
         });
-        return emps.map((e) => ({
-          id: e.id,
-          name: `${e.user?.firstName || ''} ${e.user?.lastName || ''}`.trim() || 'Unnamed',
-          email: e.user?.email || null,
-          designation: e.designation?.name || null,
-          status: e.status,
-        }));
+        return emps
+          .filter((e) => reach.hr || (!hasLeft(e) && e.user?.isActive !== false))
+          .slice(0, limit)
+          .map((e) => ({
+            id: e.id,
+            name: `${e.user?.firstName || ''} ${e.user?.lastName || ''}`.trim() || 'Unnamed',
+            email: e.user?.email || null,
+            designation: e.designation?.name || null,
+            ...(reach.hr ? { status: e.status } : {}),
+          }));
       }
       case 'list_attendance': {
+        const { employeeIds } = await this.hrContext.recordScope(owner.user, 'attendance', companyId);
         const records = await this.attendanceRepo.find({
-          where: { employee: { companyId } },
+          where: { employee: { companyId, ...(employeeIds ? { id: In(employeeIds) } : {}) } },
           relations: ['employee', 'employee.user'],
           order: { date: 'DESC' },
           take: limit,
@@ -672,9 +857,26 @@ export class ConnectorsService {
         }));
       }
       case 'list_leaves': {
-        const where: any = { companyId };
-        if (args.status) where.status = String(args.status);
-        return this.leaveRepo.find({ where, order: { createdAt: 'DESC' }, take: limit });
+        const { employeeIds } = await this.hrContext.recordScope(owner.user, 'leave', companyId);
+        const rows = await this.leaveRepo.find({
+          where: {
+            employee: { companyId, ...(employeeIds ? { id: In(employeeIds) } : {}) },
+            ...(args.status ? { status: ILike(String(args.status)) } : {}),
+          },
+          relations: ['employee', 'employee.user'],
+          order: { createdAt: 'DESC' },
+          take: limit,
+        });
+        return rows.map((l) => ({
+          id: l.id,
+          employeeId: l.employeeId,
+          employeeName: `${l.employee?.user?.firstName || ''} ${l.employee?.user?.lastName || ''}`.trim() || 'Unnamed',
+          type: l.type,
+          startDate: l.startDate,
+          endDate: l.endDate,
+          status: l.status,
+          reason: l.reason,
+        }));
       }
       case 'list_expenses': {
         return this.expenseRepo.find({ where: { companyId }, order: { createdAt: 'DESC' }, take: limit });

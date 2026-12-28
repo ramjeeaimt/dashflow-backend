@@ -13,7 +13,6 @@ import { TaskTimeLog } from './entities/task-time-log.entity';
 import { TimeEntry } from '../time-tracking/time-entry.entity';
 import { Project } from './entities/project.entity';
 import { Employee } from '../employees/employee.entity';
-import { EmployeeService } from '../employees/employee.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { TaskAlarmService } from '../scheduled-reminders/task-alarm.service';
 import { AbilityFactory, Action } from '../access-control/ability.factory';
@@ -66,6 +65,14 @@ export function normalizeTaskStatus(value: any): string | null {
     .slice(0, 40);
   return slug || null;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isUuid = (value: any) => typeof value === 'string' && UUID.test(value);
+
+const LEFT_STATUSES = new Set(['inactive', 'terminated', 'resigned', 'left']);
+/** True once a person no longer works in the company their record belongs to. */
+export const hasLeft = (employee: { status?: string; isDeleted?: boolean }) =>
+  !!employee.isDeleted || LEFT_STATUSES.has(String(employee.status || '').toLowerCase());
 
 const PRIORITIES = ['low', 'medium', 'high', 'urgent'];
 
@@ -129,7 +136,6 @@ export class TasksService {
     private readonly projectRepository: Repository<Project>,
     @InjectRepository(Employee)
     private readonly employeeRepository: Repository<Employee>,
-    private readonly employeeService: EmployeeService,
     private readonly notificationsService: NotificationsService,
     private readonly taskAlarms: TaskAlarmService,
     private readonly abilityFactory: AbilityFactory,
@@ -155,17 +161,20 @@ export class TasksService {
     const privileged = roleNames.some((r) => PRIVILEGED_ROLES.has(r)) || canUpdateAny;
 
     let employeeId: string | null = null;
-    try {
-      const employee = await this.employeeService.findByUserId(user.id);
-      employeeId = employee?.id || null;
-    } catch {
-      employeeId = null;
+    const companyId = user?.company?.id;
+    if (companyId) {
+      // Their record in the workspace they are working in. Someone removed or
+      // gone from it no longer counts as an assignee or project member there.
+      const employee = await this.employeeRepository.findOne({
+        where: { userId: user.id, companyId, isDeleted: false },
+      });
+      employeeId = employee && !hasLeft(employee) ? employee.id : null;
     }
 
     return {
       userId: user.id,
       name: `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email,
-      companyId: user.company?.id,
+      companyId,
       employeeId,
       privileged,
       canCreate: privileged || canCreate,
@@ -178,6 +187,8 @@ export class TasksService {
     actor: TaskActor,
     filters: { projectId?: string; assigneeId?: string } = {},
   ): Promise<any[]> {
+    if (!actor.companyId) return [];
+    for (const id of [filters.projectId, filters.assigneeId]) if (id && !isUuid(id)) return [];
     const query = this.taskRepository
       .createQueryBuilder('task')
       .leftJoinAndSelect('task.assignee', 'assignee')
@@ -287,6 +298,8 @@ export class TasksService {
   // ---- writes -------------------------------------------------------------
 
   async createTask(data: any, actor: TaskActor): Promise<any> {
+    if (!actor.companyId) throw new BadRequestException('Your account is not linked to a company.');
+    if (!actor.canCreate) throw new ForbiddenException('Your role cannot create tasks.');
     const title = String(data?.title || '').trim();
     if (!title) throw new BadRequestException('Task title is required.');
     const status = normalizeTaskStatus(data.status) || 'todo';
@@ -401,7 +414,15 @@ export class TasksService {
     if (data.assigneeId !== undefined) incoming.assigneeId = data.assigneeId || null;
     if (data.projectId !== undefined) incoming.projectId = data.projectId || null;
     if (data.order !== undefined && Number.isFinite(Number(data.order))) incoming.order = Math.round(Number(data.order));
-    await this.checkRefs({ projectId: incoming.projectId, assigneeId: incoming.assigneeId }, actor);
+    // Only what actually changes: saving an old task must not fail because its
+    // assignee has since left.
+    await this.checkRefs(
+      {
+        projectId: incoming.projectId !== task.projectId ? incoming.projectId : null,
+        assigneeId: incoming.assigneeId !== task.assigneeId ? incoming.assigneeId : null,
+      },
+      actor,
+    );
 
     // Moving into / out of "done" keeps completedAt and progress coherent.
     const currentStatus = normalizeTaskStatus(task.status) || 'todo';
@@ -464,7 +485,7 @@ export class TasksService {
   }
 
   async deleteTask(id: string, actor: TaskActor): Promise<{ success: boolean }> {
-    const task = await this.taskRepository.findOne({ where: { id } });
+    const task = isUuid(id) ? await this.taskRepository.findOne({ where: { id } }) : null;
     if (!task || task.companyId !== actor.companyId) {
       throw new NotFoundException('Task not found');
     }
@@ -503,7 +524,9 @@ export class TasksService {
     return { success: true };
   }
 
-  async addComment(id: string, content: string, actor: TaskActor): Promise<TaskComment> {
+  async addComment(id: string, rawContent: string, actor: TaskActor): Promise<TaskComment> {
+    const content = String(rawContent ?? '').trim();
+    if (!content) throw new BadRequestException('Comment cannot be empty.');
     const task = await this.loadVisible(id, actor);
 
     const comment = await this.commentRepository.save(
@@ -511,7 +534,7 @@ export class TasksService {
         taskId: id,
         authorId: actor.userId,
         authorName: actor.name,
-        content: content.trim(),
+        content,
       }),
     );
 
@@ -555,11 +578,12 @@ export class TasksService {
 
   // ---- visibility helpers -------------------------------------------------
 
-  private async projectIdsForEmployee(
+  /** Projects this person is on the team of. */
+  async projectIdsForEmployee(
     employeeId: string | null,
     companyId: string,
   ): Promise<string[]> {
-    if (!employeeId) return [];
+    if (!employeeId || !companyId) return [];
     const projects = await this.projectRepository.find({ where: { companyId } });
     return projects
       .filter((p) => {
@@ -575,7 +599,7 @@ export class TasksService {
 
   /** Loads a task in the actor's company that they are allowed to see, or throws. */
   private async loadVisible(id: string, actor: TaskActor, relations: string[] = []): Promise<Task> {
-    const task = await this.taskRepository.findOne({ where: { id }, relations });
+    const task = isUuid(id) ? await this.taskRepository.findOne({ where: { id }, relations }) : null;
     if (!task || task.companyId !== actor.companyId) {
       throw new NotFoundException('Task not found');
     }
@@ -597,20 +621,27 @@ export class TasksService {
     actor: TaskActor,
   ): Promise<{ parent: Task | null }> {
     if (refs.projectId) {
-      const project = await this.projectRepository.findOne({ where: { id: refs.projectId } });
+      const project = isUuid(refs.projectId)
+        ? await this.projectRepository.findOne({ where: { id: refs.projectId } })
+        : null;
       if (!project || project.companyId !== actor.companyId) {
         throw new BadRequestException('That project was not found.');
       }
     }
     if (refs.assigneeId) {
-      const emp = await this.employeeRepository.findOne({ where: { id: refs.assigneeId } });
+      const emp = isUuid(refs.assigneeId)
+        ? await this.employeeRepository.findOne({ where: { id: refs.assigneeId } })
+        : null;
       if (!emp || emp.companyId !== actor.companyId) {
         throw new BadRequestException('That assignee was not found.');
       }
+      if (hasLeft(emp)) throw new BadRequestException('That person no longer works here. Pick someone else.');
     }
     let parent: Task | null = null;
     if (refs.parentTaskId) {
-      parent = await this.taskRepository.findOne({ where: { id: refs.parentTaskId } });
+      parent = isUuid(refs.parentTaskId)
+        ? await this.taskRepository.findOne({ where: { id: refs.parentTaskId } })
+        : null;
       if (!parent || parent.companyId !== actor.companyId) {
         throw new BadRequestException('The parent task was not found.');
       }
@@ -620,11 +651,18 @@ export class TasksService {
 
   private async assertCanView(task: Task, actor: TaskActor): Promise<void> {
     if (actor.privileged) return;
-    if (task.assigneeId && task.assigneeId === actor.employeeId) return;
-    if (task.createdById === actor.userId) return;
-    if (task.projectId) {
-      const projectIds = await this.projectIdsForEmployee(actor.employeeId, actor.companyId);
-      if (projectIds.includes(task.projectId)) return;
+    const projectIds = await this.projectIdsForEmployee(actor.employeeId, actor.companyId);
+    // A task's subtasks are listed on it, so whoever can open the task can open
+    // them too. The limit only guards against a loop in old data.
+    let current: Task | null = task;
+    for (let depth = 0; current && depth < 10; depth++) {
+      if (current.companyId !== actor.companyId) break;
+      if (actor.employeeId && current.assigneeId === actor.employeeId) return;
+      if (current.createdById && current.createdById === actor.userId) return;
+      if (current.projectId && projectIds.includes(current.projectId)) return;
+      current = current.parentTaskId
+        ? await this.taskRepository.findOne({ where: { id: current.parentTaskId } })
+        : null;
     }
     throw new ForbiddenException('You do not have access to this task.');
   }
@@ -652,6 +690,8 @@ export class TasksService {
     const editable = actor ? this.canEdit(task, actor) : false;
     return {
       ...task,
+      assignee: this.publicAssignee(task.assignee),
+      project: this.publicProject(task.project),
       status,
       isMine: !!actor?.employeeId && task.assigneeId === actor.employeeId,
       canEdit: editable,
@@ -666,6 +706,40 @@ export class TasksService {
       daysRemaining,
       isOverdue,
       ...extra,
+    };
+  }
+
+  /**
+   * Everyone on a task sees who it belongs to, not that person's employee file
+   * (salary, address, date of birth, documents…).
+   */
+  private publicAssignee(e: Employee | null | undefined): any {
+    if (!e) return e ?? null;
+    return {
+      id: e.id,
+      userId: e.userId,
+      employeeCode: e.employeeCode,
+      avatar: e.avatar,
+      role: e.role,
+      status: e.status,
+      user: e.user
+        ? { id: e.user.id, firstName: e.user.firstName, lastName: e.user.lastName, email: e.user.email }
+        : null,
+    };
+  }
+
+  /** Same for the project: its name and dates, not its payments or client contacts. */
+  private publicProject(p: Project | null | undefined): any {
+    if (!p) return p ?? null;
+    return {
+      id: p.id,
+      name: p.projectName,
+      projectName: p.projectName,
+      description: p.description,
+      phase: p.phase,
+      status: p.status,
+      assigningDate: p.assigningDate,
+      deadline: p.deadline,
     };
   }
 

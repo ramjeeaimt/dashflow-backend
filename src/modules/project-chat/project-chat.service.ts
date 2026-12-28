@@ -9,7 +9,8 @@ import { In, LessThan, Repository } from 'typeorm';
 import type { Express } from 'express';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
-import { TaskActor, TasksService } from '../projects/tasks.service';
+import { User } from '../users/user.entity';
+import { hasLeft, TaskActor, TasksService } from '../projects/tasks.service';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -31,6 +32,8 @@ export class ProjectChatService {
     private readonly projects: Repository<Project>,
     @InjectRepository(Employee)
     private readonly employees: Repository<Employee>,
+    @InjectRepository(User)
+    private readonly users: Repository<User>,
     private readonly tasks: TasksService,
     private readonly cloudinary: CloudinaryService,
     private readonly gateway: NotificationsGateway,
@@ -72,7 +75,7 @@ export class ProjectChatService {
       where: { id: In(ids) },
       relations: ['user', 'designation'],
     });
-    return rows.map((e) => ({
+    return rows.filter((e) => !hasLeft(e) && e.user?.isActive !== false).map((e) => ({
       id: e.id,
       userId: e.userId,
       name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() || 'Employee' : 'Employee',
@@ -175,6 +178,8 @@ export class ProjectChatService {
   async remove(messageId: string, actor: TaskActor) {
     const msg = await this.messages.findOne({ where: { id: messageId } });
     if (!msg || msg.companyId !== actor.companyId) throw new NotFoundException('Message not found');
+    // Off the team means out of the chat, for reading and for deleting.
+    const project = await this.loadProject(msg.projectId, actor);
     if (msg.senderUserId !== actor.userId && !actor.privileged) {
       throw new ForbiddenException('You can only delete your own messages.');
     }
@@ -183,8 +188,7 @@ export class ProjectChatService {
     msg.attachments = null;
     await this.messages.save(msg);
     const view = this.view(msg);
-    const project = await this.projects.findOne({ where: { id: msg.projectId } });
-    if (project) this.fanOut(project, actor, view, true).catch(() => undefined);
+    this.fanOut(project, actor, view, true).catch(() => undefined);
     return view;
   }
 
@@ -241,11 +245,35 @@ export class ProjectChatService {
     };
   }
 
+  /** Managers who are not on the team but have written here, so they see the replies. */
+  private async managersInChat(project: Project, known: Set<string>): Promise<string[]> {
+    const rows = await this.messages
+      .createQueryBuilder('m')
+      .select('DISTINCT m.senderUserId', 'userId')
+      .where('m.projectId = :id', { id: project.id })
+      .getRawMany();
+    const ids = rows.map((r) => r.userId).filter((id) => id && !known.has(id));
+    if (!ids.length) return [];
+    const users = await this.users.find({
+      where: { id: In(ids), isActive: true },
+      relations: ['company', 'companies', 'roles', 'roles.permissions', 'permissions'],
+    });
+    const out: string[] = [];
+    for (const user of users) {
+      const company = [user.company, ...(user.companies || [])].find((c) => c?.id === project.companyId);
+      if (!company) continue;
+      user.company = company;
+      if (this.isMember(project, await this.actor(user))) out.push(user.id);
+    }
+    return out;
+  }
+
   /** Live update to everyone on the team, and a push to the others. */
   private async fanOut(project: Project, actor: TaskActor, message: any, deleted = false) {
     const team = await this.teamPeople(project);
     const userIds = new Set<string>(team.map((t) => t.userId).filter(Boolean));
     userIds.add(actor.userId);
+    for (const userId of await this.managersInChat(project, userIds)) userIds.add(userId);
     for (const userId of userIds) {
       this.gateway.sendToUser(userId, 'chat_message', { ...message, projectName: project.projectName });
     }

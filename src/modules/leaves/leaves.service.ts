@@ -134,6 +134,11 @@ export class LeavesService {
       .leftJoinAndSelect('employee.user', 'user')
       .orderBy('leave.createdAt', 'DESC');
 
+    if (filters?.employeeIds) {
+      if (!filters.employeeIds.length) return [];
+      query.andWhere('leave.employeeId IN (:...employeeIds)', { employeeIds: filters.employeeIds });
+    }
+
     if (filters?.employeeId) {
       query.andWhere(
         '(employee.userId = :empId OR leave.employeeId = :empId)',
@@ -317,8 +322,8 @@ export class LeavesService {
   }
   async update(id: string, updateLeaveDto: any): Promise<Leave> {
     const leave = await this.leavesRepository.preload({
-      id,
       ...updateLeaveDto,
+      id,
     });
     if (!leave) {
       throw new NotFoundException(`Leave with ID ${id} not found`);

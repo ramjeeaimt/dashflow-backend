@@ -319,8 +319,8 @@ export class MailService {
           <p style="margin: 4px 0;"><strong>Date:</strong> ${data.date}</p>
           <p style="margin: 4px 0;"><strong>Check-in Time:</strong> ${data.checkInTime}</p>
           <p style="margin: 4px 0;"><strong>Check-out Time:</strong> ${formattedTime}</p>
-          <p style="margin: 4px 0;"><strong>Total Work Hours:</strong> ${data.workHours.toFixed(2)} hrs</p>
-          <p style="margin: 4px 0;"><strong>Overtime:</strong> ${data.overtime.toFixed(2)} hrs</p>
+          <p style="margin: 4px 0;"><strong>Total Work Hours:</strong> ${Number(data.workHours || 0).toFixed(2)} hrs</p>
+          <p style="margin: 4px 0;"><strong>Overtime:</strong> ${Number(data.overtime || 0).toFixed(2)} hrs</p>
         </div>
       </div>
     `;

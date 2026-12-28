@@ -3,12 +3,8 @@ import { PassportStrategy } from '@nestjs/passport';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { UserService } from '../users/user.service';
-import { User } from '../users/user.entity';
-
-interface CachedUser {
-  user: User;
-  expiresAt: number;
-}
+import { userCache } from './auth-cache';
+import { jwtSecret, passwordStamp } from './token.util';
 
 // Resolving the user (6-relation join) on EVERY request dominates API latency.
 // A short TTL cache bounds staleness: role/permission changes take at most
@@ -16,21 +12,7 @@ interface CachedUser {
 const DEFAULT_TTL_MS = 30_000;
 const MAX_CACHE_ENTRIES = 5_000;
 
-// Module-level so other modules can evict a user the moment their access
-// changes (e.g. deactivated on exit) instead of waiting out the TTL.
-const userCache = new Map<string, CachedUser>();
-
-/** Forget every cached session, e.g. after a company is blocked or its plan changes. */
-export function clearAuthCache() {
-  userCache.clear();
-}
-
-/** Drop every cached session variant of a user (all active workspaces). */
-export function evictAuthUser(userId: string) {
-  for (const key of userCache.keys()) {
-    if (key.startsWith(`${userId}:`)) userCache.delete(key);
-  }
-}
+export { clearAuthCache, evictAuthUser } from './auth-cache';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -44,7 +26,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: configService.get<string>('JWT_SECRET') || 'defaultSecret',
+      secretOrKey: jwtSecret(),
     });
     this.ttlMs = parseInt(
       configService.get<string>('AUTH_USER_CACHE_TTL_MS') ?? `${DEFAULT_TTL_MS}`,
@@ -59,7 +41,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (this.ttlMs > 0) {
       const cached = this.userCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
-        return cached.user;
+        return this.stampMatches(payload, cached.user) ? cached.user : null;
       }
     }
 
@@ -69,6 +51,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       this.userCache.delete(cacheKey);
       return null;
     }
+    if (!this.stampMatches(payload, user)) return null;
 
     // Preserve the active workspace from the JWT session.
     // This allows the user to switch companies without mutating the database.
@@ -92,5 +75,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     return user;
+  }
+
+  /** Logins made before the current password are refused. Tokens issued before this check have no stamp. */
+  private stampMatches(payload: any, user: { password?: string }): boolean {
+    return !payload.pv || payload.pv === passwordStamp(user.password);
   }
 }

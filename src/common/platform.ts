@@ -13,6 +13,10 @@ export const RESERVED_ROLE_NAMES = ['super admin'];
 export const isReservedRoleName = (name: any) =>
   RESERVED_ROLE_NAMES.includes(String(name || '').trim().toLowerCase());
 
+/** These addresses run the platform, so nobody may sign up with or change to one. */
+export const isPlatformEmail = (email: any) =>
+  PLATFORM_ADMIN_EMAILS.includes(String(email || '').trim().toLowerCase());
+
 export function isPlatformAdmin(user: any): boolean {
   if (!user) return false;
   const email = String(user.email || '').trim().toLowerCase();

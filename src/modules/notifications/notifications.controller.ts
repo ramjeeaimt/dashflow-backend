@@ -9,6 +9,7 @@ import {
     UseGuards,
     Request,
 } from '@nestjs/common';
+import { companyIdOf, isPlatformAdmin } from '../../common/platform';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { AbilitiesGuard } from '../access-control/abilities.guard';
@@ -41,7 +42,9 @@ export class NotificationsController {
     @UseGuards(AbilitiesGuard)
     @CheckAbilities({ action: Action.Create, subject: 'notification' })
     send(@Request() req, @Body() body: any) {
-        const companyId = req.user.employee?.companyId || body.companyId;
+        const companyId = isPlatformAdmin(req.user)
+            ? body.companyId || companyIdOf(req.user)
+            : companyIdOf(req.user);
         return this.notificationsService.send({
             ...body,
             companyId,

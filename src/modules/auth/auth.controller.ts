@@ -62,6 +62,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Post('impersonate')
   async impersonate(@Request() req, @Body('userId') userId: string) {
+    this.assertOwnSession(req, 'signing in as someone else');
     const requester = await this.userService.findById(req.user.id);
     if (!requester) throw new UnauthorizedException('User not found');
     const target = userId ? await this.userService.findById(userId) : null;
@@ -97,7 +98,19 @@ export class AuthController {
       })
       .catch(() => undefined);
 
-    return this.authService.impersonate(target.id);
+    return this.authService.impersonate(
+      target.id,
+      { by: requester.id, scope: platform ? 'platform' : 'company' },
+      // A company admin sees the person's work in this company only.
+      platform ? undefined : req.user.company,
+    );
+  }
+
+  /** "Sign in as" is for looking and helping, not for taking the account over. */
+  private assertOwnSession(req: any, doing: string) {
+    if (this.authService.impersonationOf(req.headers?.authorization)) {
+      throw new ForbiddenException(`Return to your own account before ${doing}.`);
+    }
   }
 
   @Post('register')
@@ -134,7 +147,11 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Post('switch-company')
   async switchCompany(@Request() req, @Body('companyId') companyId: string) {
-    return this.authService.switchCompany(req.user.id, companyId);
+    return this.authService.switchCompany(
+      req.user.id,
+      companyId,
+      this.authService.impersonationOf(req.headers?.authorization),
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -162,7 +179,7 @@ export class AuthController {
       department: user.department,
       role: user.roles?.[0]?.name || 'Employee',
       roles: user.roles,
-      permissions: user.permissions || [],
+      permissions: this.authService.flattenPermissions(user),
     };
   }
 
@@ -178,13 +195,15 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Patch('change-password')
   async changePassword(@Request() req, @Body() dto: ChangePasswordDto) {
-    return this.authService.changeOwnPassword(req.user.id, dto.newPassword);
+    this.assertOwnSession(req, 'changing the password');
+    return this.authService.changeOwnPassword(req.user.id, dto.newPassword, req.user.company);
   }
 
   /** Record Face ID or a fingerprint for this phone. The biometric stays on the device. */
   @UseGuards(JwtAuthGuard)
   @Post('biometric/register')
   async registerBiometric(@Request() req, @Body() dto: RegisterBiometricDto) {
+    this.assertOwnSession(req, 'turning on biometric login');
     return this.authService.registerBiometric(req.user.id, dto);
   }
 

@@ -1,5 +1,6 @@
 import { planOf } from '../../common/plans';
-import { Injectable, ConflictException, ForbiddenException } from '@nestjs/common';
+import { isCompanyAdmin, isPlatformEmail } from '../../common/platform';
+import { BadRequestException, Injectable, ConflictException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Employee } from './employee.entity';
@@ -87,7 +88,15 @@ export class EmployeeService {
           );
         }
         userId = userObj.id;
+        // Hired again after leaving another company: their login works again.
+        if (userObj.isActive === false) {
+          userObj.isActive = true;
+          await this.userService.saveUser(userObj);
+        }
       } else {
+        if (isPlatformEmail(createEmployeeDto.email)) {
+          throw new BadRequestException('This email cannot be used. Please choose another one.');
+        }
         userObj = await this.userService.create({
           email: createEmployeeDto.email,
           password: createEmployeeDto.password || 'welcome123',
@@ -130,8 +139,13 @@ export class EmployeeService {
 
       const [roles, perms] = await Promise.all([fetchRoles(), fetchPerms()]);
 
-      if (roles) userObj.roles = roles;
-      if (perms) userObj.permissions = perms;
+      // Added to what they have: the same login may already work for another company.
+      const merge = (have: any[] = [], add: any[]) => [
+        ...have,
+        ...add.filter((item) => !have.some((h) => h.id === item.id)),
+      ];
+      if (roles) userObj.roles = merge(userObj.roles, roles);
+      if (perms) userObj.permissions = merge(userObj.permissions, perms);
 
       await this.userService.saveUser(userObj);
     } else if (!hasRoles && !hasPerms) {
@@ -350,6 +364,39 @@ export class EmployeeService {
     });
   }
 
+  /**
+   * Managers and HR may add and edit people, but only an admin can make someone
+   * an admin, hand out extra permissions, or touch an admin's own login.
+   * Otherwise editing people would be a way to promote yourself.
+   */
+  async assertMayGrant(
+    actor: any,
+    dto: { roleIds?: string[]; permissionIds?: string[]; email?: string; password?: string },
+    target?: Employee | null,
+  ): Promise<void> {
+    if (isCompanyAdmin(actor)) return;
+    const targetUser = target?.userId ? await this.userService.findById(target.userId) : null;
+    const newOnes = (ids: string[] | undefined, have: { id: string }[] | undefined) =>
+      (ids || []).filter((id) => !(have || []).some((h) => h.id === id));
+
+    const addedRoles = await this.userService.findRolesByIds(newOnes(dto.roleIds, targetUser?.roles));
+    if (addedRoles.some((r) => r.name.trim().toLowerCase() === 'admin')) {
+      throw new ForbiddenException('Only an admin can give someone the Admin role.');
+    }
+    if (newOnes(dto.permissionIds, targetUser?.permissions).length) {
+      throw new ForbiddenException('Only an admin can give extra permissions.');
+    }
+
+    if (!targetUser || !isCompanyAdmin(targetUser) || targetUser.id === actor.id) return;
+    const emailChanged = dto.email && dto.email.trim().toLowerCase() !== targetUser.email.toLowerCase();
+    const adminRemoved =
+      dto.roleIds &&
+      targetUser.roles.some((r) => r.name.trim().toLowerCase() === 'admin' && !dto.roleIds!.includes(r.id));
+    if (dto.password || emailChanged || adminRemoved) {
+      throw new ForbiddenException("Only an admin can change another admin's login or role.");
+    }
+  }
+
   async findByUserId(userId: string): Promise<Employee | null> {
     return this.employeeRepository.findOne({
       where: { userId },
@@ -367,7 +414,7 @@ export class EmployeeService {
       password?: string;
     },
   ): Promise<Employee | null> {
-    console.log('[EmployeeService] Updating employee:', id, updateEmployeeDto);
+    console.log('[EmployeeService] Updating employee:', id);
     try {
       const employee = await this.findOne(id);
       if (!employee) {
@@ -560,11 +607,29 @@ export class EmployeeService {
 
       // Soft delete
       await this.employeeRepository.update(id, { isDeleted: true });
+      await this.endLoginIfGone(employee.userId);
       console.log(`[EmployeeService] Employee ${id} soft-deleted`);
     } catch (error) {
       console.error('[EmployeeService] Failed to delete employee:', error);
       throw error; // <-- ye line add karni hai
     }
+  }
+
+  /**
+   * A removed employee must not keep signing in. Same rule as offboarding: the
+   * login stays when they still work for another company here. Admins keep it
+   * too, since an admin does not need an employee record.
+   */
+  private async endLoginIfGone(userId: string | null): Promise<void> {
+    if (!userId) return;
+    const stillEmployed = await this.employeeRepository.count({
+      where: { userId, isDeleted: false, status: 'active' },
+    });
+    if (stillEmployed) return;
+    const user = await this.userService.findById(userId);
+    if (!user || isCompanyAdmin(user)) return;
+    user.isActive = false;
+    await this.userService.saveUser(user);
   }
 
   async count(companyId?: string): Promise<number> {

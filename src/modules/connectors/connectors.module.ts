@@ -5,7 +5,10 @@ import { ConnectorPolicy, ConnectorAuditLog } from './connector-extras.entity';
 import { ConnectorsService } from './connectors.service';
 import { ConnectorsController } from './connectors.controller';
 import { McpController } from './mcp.controller';
-import { Task } from '../projects/entities/task.entity';
+import { UserModule } from '../users/user.module';
+import { ProjectsModule } from '../projects/projects.module';
+import { HrModule } from '../hr/hr.module';
+import { AccessControlModule } from '../access-control/access-control.module';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
@@ -18,13 +21,16 @@ import { Expense } from '../finance/entities/expense.entity';
       ConnectorToken,
       ConnectorPolicy,
       ConnectorAuditLog,
-      Task,
       Project,
       Employee,
       Attendance,
       Leave,
       Expense,
     ]),
+    UserModule,
+    ProjectsModule,
+    AccessControlModule,
+    HrModule,
   ],
   controllers: [ConnectorsController, McpController],
   providers: [ConnectorsService],

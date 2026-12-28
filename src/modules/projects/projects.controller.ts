@@ -9,7 +9,10 @@ import {
   Query,
   UseGuards,
   Request,
+  NotFoundException,
+  ParseUUIDPipe,
 } from '@nestjs/common';
+import { companyIdOf, isPlatformAdmin } from '../../common/platform';
 import { ProjectsService } from './projects.service';
 import { TasksService } from './tasks.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -28,8 +31,8 @@ export class ProjectsController {
   // Clients
   @Post('clients')
   @CheckAbilities({ action: Action.Create, subject: 'client' })
-  createClient(@Body() data: any) {
-    return this.projectsService.createClient(data);
+  createClient(@Body() data: any, @Request() req: any) {
+    return this.projectsService.createClient(this.inOwnCompany(data, req.user));
   }
 
   @Get('clients')
@@ -45,10 +48,7 @@ export class ProjectsController {
   @Post()
   @CheckAbilities({ action: Action.Create, subject: 'project' })
   createProject(@Body() data: any, @Request() req: any) {
-    if (req.user?.company?.id && !data.companyId) {
-      data.companyId = req.user.company.id;
-    }
-    return this.projectsService.createProject(data);
+    return this.projectsService.createProject(this.inOwnCompany(data, req.user));
   }
 
   @Get()
@@ -64,7 +64,7 @@ export class ProjectsController {
   // Kept for the mobile app; they run through TasksService so they get the same
   // company scoping, visibility rules, status mapping and activity log as /tasks.
   @Post('tasks')
-  @CheckAbilities({ action: Action.Create, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async createTask(@Body() data: any, @Request() req: any) {
     const actor = await this.tasksService.resolveActor(req.user);
     return this.tasksService.createTask(data || {}, actor);
@@ -101,22 +101,37 @@ export class ProjectsController {
   // Parameterized project routes (AFTER static routes)
   @Get(':id')
   @CheckAbilities({ action: Action.Read, subject: 'project' })
-  findOneProject(@Param('id') id: string) {
+  async findOneProject(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    await this.assertOwnProject(id, req.user);
     return this.projectsService.findOneProjectDetailed(id);
   }
 
   @Put(':id')
   @CheckAbilities({ action: Action.Update, subject: 'project' })
-  updateProject(@Param('id') id: string, @Body() data: any, @Request() req: any) {
-    if (req.user?.company?.id && !data.companyId) {
-      data.companyId = req.user.company.id;
-    }
-    return this.projectsService.updateProject(id, data);
+  async updateProject(@Param('id', ParseUUIDPipe) id: string, @Body() data: any, @Request() req: any) {
+    await this.assertOwnProject(id, req.user);
+    // A project never moves to another company.
+    const { companyId, company, ...changes } = data || {};
+    return this.projectsService.updateProject(id, changes);
   }
 
   @Delete(':id')
   @CheckAbilities({ action: Action.Delete, subject: 'project' })
-  deleteProject(@Param('id') id: string) {
+  async deleteProject(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    await this.assertOwnProject(id, req.user);
     return this.projectsService.deleteProject(id);
+  }
+
+  private async assertOwnProject(id: string, user: any) {
+    const project = await this.projectsService.findOneProject(id);
+    if (!project || (!isPlatformAdmin(user) && project.companyId !== companyIdOf(user))) {
+      throw new NotFoundException('Project not found');
+    }
+  }
+
+  /** New records go into the caller's company; only the platform may name another. */
+  private inOwnCompany(data: any, user: any) {
+    const requested = isPlatformAdmin(user) ? data?.companyId : null;
+    return { ...data, companyId: requested || companyIdOf(user) };
   }
 }

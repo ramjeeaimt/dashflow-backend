@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { Role } from './role.entity';
 import { Permission } from './permission.entity';
+import { clearAuthCache } from '../auth/auth-cache';
 
 @Injectable()
 export class AccessControlService {
@@ -59,7 +60,9 @@ export class AccessControlService {
       });
     }
 
-    return this.roleRepository.save(role);
+    const saved = await this.roleRepository.save(role);
+    clearAuthCache(); // everyone holding this role gets the new rights at once
+    return saved;
   }
 
   async findAllPermissions() {
@@ -157,6 +160,8 @@ export class AccessControlService {
       throw new BadRequestException('The Admin role cannot be deleted.');
     }
 
-    return this.roleRepository.remove(role);
+    const removed = await this.roleRepository.remove(role);
+    clearAuthCache();
+    return removed;
   }
 }

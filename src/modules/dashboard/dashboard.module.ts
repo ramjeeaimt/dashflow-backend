@@ -6,6 +6,7 @@ import { AttendanceModule } from '../attendance/attendance.module';
 import { ProjectsModule } from '../projects/projects.module';
 import { LeavesModule } from '../leaves/leaves.module';
 import { AuditLogModule } from '../audit-logs/audit-log.module';
+import { HrModule } from '../hr/hr.module';
 import { FinanceModule } from '../finance/finance.module';
 
 @Module({
@@ -16,6 +17,7 @@ import { FinanceModule } from '../finance/finance.module';
     LeavesModule,
     AuditLogModule,
     FinanceModule,
+    HrModule,
   ],
   controllers: [DashboardController],
   providers: [DashboardService],

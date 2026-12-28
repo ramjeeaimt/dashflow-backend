@@ -5,6 +5,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -18,6 +19,12 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { TeamChatService } from './team-chat.service';
 
+const companyOf = (req: any): string => {
+  const id = req.user?.company?.id;
+  if (!id) throw new BadRequestException('Your account is not linked to a company.');
+  return id;
+};
+
 @Controller('team-chat')
 @UseGuards(JwtAuthGuard)
 export class TeamChatController {
@@ -28,46 +35,47 @@ export class TeamChatController {
 
   @Get('bootstrap')
   bootstrap(@Request() req: any) {
-    return this.service.getBootstrap(req.user.company.id, req.user);
+    return this.service.getBootstrap(companyOf(req), req.user);
   }
 
   @Post('channels')
   createChannel(@Body() body: any, @Request() req: any) {
-    return this.service.createChannel(req.user.company.id, req.user, body);
+    return this.service.createChannel(companyOf(req), req.user, body);
   }
 
   @Post('dm')
   openDm(@Body() body: { targetUserId: string }, @Request() req: any) {
-    return this.service.openDm(req.user.company.id, req.user, body?.targetUserId);
+    return this.service.openDm(companyOf(req), req.user, body?.targetUserId);
   }
 
   @Get('channels/:id/members')
-  getMembers(@Param('id') id: string, @Request() req: any) {
-    return this.service.getChannelMembers(req.user.company.id, id, req.user.id);
+  getMembers(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.service.getChannelMembers(companyOf(req), id, req.user.id);
   }
 
   @Post('channels/:id/members')
-  addMembers(@Param('id') id: string, @Body() body: { userIds: string[] }, @Request() req: any) {
-    return this.service.addMembers(req.user.company.id, id, req.user.id, body?.userIds || []);
+  addMembers(@Param('id', ParseUUIDPipe) id: string, @Body() body: { userIds: string[] }, @Request() req: any) {
+    return this.service.addMembers(companyOf(req), id, req.user.id, body?.userIds || []);
   }
 
   @Get('channels/:id/messages')
   getMessages(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Query('parentId') parentId?: string,
     @Query('search') search?: string,
+    @Query('before') before?: string,
     @Request() req?: any,
   ) {
-    return this.service.getMessages(req.user.company.id, id, req.user.id, { parentId, search });
+    return this.service.getMessages(companyOf(req), id, req.user.id, { parentId, search, before });
   }
 
   @Post('channels/:id/messages')
-  sendMessage(@Param('id') id: string, @Body() body: any, @Request() req: any) {
-    return this.service.sendMessage(req.user.company.id, id, req.user, body);
+  sendMessage(@Param('id', ParseUUIDPipe) id: string, @Body() body: any, @Request() req: any) {
+    return this.service.sendMessage(companyOf(req), id, req.user, body);
   }
 
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 50 * 1024 * 1024 } }))
   async upload(@UploadedFile() file: Express.Multer.File) {
     if (!file) throw new BadRequestException('File is required.');
     const res = await this.cloudinary.uploadAnyFile(file);
@@ -80,17 +88,17 @@ export class TeamChatController {
   }
 
   @Patch('messages/:id')
-  updateMessage(@Param('id') id: string, @Body() body: any, @Request() req: any) {
-    return this.service.updateMessage(req.user.company.id, id, req.user, body);
+  updateMessage(@Param('id', ParseUUIDPipe) id: string, @Body() body: any, @Request() req: any) {
+    return this.service.updateMessage(companyOf(req), id, req.user, body);
   }
 
   @Delete('messages/:id')
-  deleteMessage(@Param('id') id: string, @Request() req: any) {
-    return this.service.deleteMessage(req.user.company.id, id, req.user);
+  deleteMessage(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.service.deleteMessage(companyOf(req), id, req.user);
   }
 
   @Post('messages/:id/reactions')
-  toggleReaction(@Param('id') id: string, @Body() body: { emoji: string }, @Request() req: any) {
-    return this.service.toggleReaction(req.user.company.id, id, req.user.id, body?.emoji);
+  toggleReaction(@Param('id', ParseUUIDPipe) id: string, @Body() body: { emoji: string }, @Request() req: any) {
+    return this.service.toggleReaction(companyOf(req), id, req.user.id, body?.emoji);
   }
 }

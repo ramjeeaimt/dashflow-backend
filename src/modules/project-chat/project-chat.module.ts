@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
+import { User } from '../users/user.entity';
 import { ProjectsModule } from '../projects/projects.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AccessControlModule } from '../access-control/access-control.module';
@@ -12,7 +13,7 @@ import { ProjectChatController } from './project-chat.controller';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([ProjectMessage, Project, Employee]),
+    TypeOrmModule.forFeature([ProjectMessage, Project, Employee, User]),
     ProjectsModule,
     NotificationsModule,
     AccessControlModule,

@@ -717,6 +717,13 @@ export class AttendanceService {
       });
     }
 
+    if (filters?.employeeIds) {
+      if (!filters.employeeIds.length) return [];
+      query.andWhere('attendance.employeeId IN (:...employeeIds)', {
+        employeeIds: filters.employeeIds,
+      });
+    }
+
     if (filters?.employeeId || filters?.userId) {
       let targetEmployeeId = filters.employeeId || filters.userId;
       const employee = await this.employeeService.findByUserId(targetEmployeeId);
@@ -1224,7 +1231,7 @@ export class AttendanceService {
   }
 
   async getAnalytics(filters?: any): Promise<any> {
-    const { startDate, endDate, companyId, departmentId } = filters;
+    const { startDate, endDate, companyId, departmentId, employeeIds } = filters;
 
     const query = this.attendanceRepository
       .createQueryBuilder('attendance')
@@ -1234,6 +1241,12 @@ export class AttendanceService {
 
     if (companyId) {
       query.andWhere('employee.companyId = :companyId', { companyId });
+    }
+
+    if (employeeIds) {
+      query.andWhere(employeeIds.length ? 'attendance.employeeId IN (:...employeeIds)' : '1 = 0', {
+        employeeIds,
+      });
     }
 
     if (departmentId && departmentId !== 'all') {
@@ -1248,7 +1261,10 @@ export class AttendanceService {
     }
 
     const records = await query.getMany();
-    const totalEmployees = await this.employeeService.findAll({ companyId });
+    const allEmployees = await this.employeeService.findAll({ companyId });
+    const totalEmployees = employeeIds
+      ? allEmployees.filter((e) => employeeIds.includes(e.id))
+      : allEmployees;
     const employeeCount = totalEmployees.length || 1;
 
     // Calculate Metrics

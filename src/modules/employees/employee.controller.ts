@@ -55,6 +55,7 @@ export class EmployeeController {
       if (!companyId) throw new ForbiddenException('This account is not attached to a company.');
       createEmployeeDto.companyId = companyId;
     }
+    await this.employeeService.assertMayGrant(req.user, createEmployeeDto);
     return this.employeeService.create(createEmployeeDto);
   }
 
@@ -81,6 +82,8 @@ export class EmployeeController {
     if (!email || !firstName) {
       throw new ForbiddenException('Email and first name are required to send an invite.');
     }
+
+    await this.employeeService.assertMayGrant(req.user, { roleIds: body?.roleIds });
 
     const tempPassword = `Dash@${Math.floor(100000 + Math.random() * 900000)}`;
     const employeeCode = `INV-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -232,7 +235,8 @@ export class EmployeeController {
     @Body() updateEmployeeDto: UpdateEmployeeDto,
     @Request() req: any,
   ) {
-    await this.inMyCompany(id, req);
+    const target = await this.inMyCompany(id, req);
+    await this.employeeService.assertMayGrant(req.user, updateEmployeeDto, target);
     if (!isPlatformAdmin(req.user)) delete (updateEmployeeDto as any).companyId;
     const employee = await this.employeeService.update(id, updateEmployeeDto);
     return employee ? this.transformEmployee(employee) : null;

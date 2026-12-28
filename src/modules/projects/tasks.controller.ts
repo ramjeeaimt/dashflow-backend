@@ -19,9 +19,8 @@ import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 
 /**
- * Route guards only require `read task` (which every signed-in user has) for
- * everything except creating. Who may see or change a particular task is
- * decided in TasksService: assignees and project members can move it along,
+ * Route guards only require `read task` (which every signed-in user has). Who
+ * may create, see or change a task is decided in TasksService: assignees and project members can move it along,
  * its creator or anyone with `update task` can edit or delete it.
  *
  * Advanced task board API — list/kanban/calendar data, plus per-task detail,
@@ -45,8 +44,9 @@ export class TasksController {
     return this.tasksService.findTasks(actor, { projectId, assigneeId });
   }
 
+  // The service checks who may create, so managers by role name are included.
   @Post()
-  @CheckAbilities({ action: Action.Create, subject: 'task' })
+  @CheckAbilities({ action: Action.Read, subject: 'task' })
   async create(@Body() data: any, @Request() req: any) {
     if (!data?.title || !String(data.title).trim()) {
       throw new BadRequestException('Task title is required.');

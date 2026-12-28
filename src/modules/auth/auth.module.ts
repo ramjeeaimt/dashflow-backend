@@ -6,6 +6,9 @@ import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
+import { SocketAuthService } from './socket-auth.service';
+import { DEFAULT_TOKEN_TTL, jwtSecret } from './token.util';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { AuditLogModule } from '../audit-logs/audit-log.module';
 import { CompanyModule } from '../companies/company.module';
 import { UserModule } from '../users/user.module';
@@ -25,18 +28,19 @@ import { ForgotPasswordModule } from './forgot-password/forgot-password.module';
     AccessControlModule,
     DesignationModule,
     EmployeeModule,
+    NotificationsModule,
     TypeOrmModule.forFeature([BiometricCredential]),
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET') || 'super-secret-key-change-in-production',
-        signOptions: { expiresIn: configService.get<string>('JWT_EXPIRES_IN') || '365d' },
+        secret: jwtSecret(),
+        signOptions: { expiresIn: configService.get<string>('JWT_EXPIRES_IN') || DEFAULT_TOKEN_TTL },
       }),
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, JwtStrategy, SocketAuthService],
   controllers: [AuthController],
   exports: [AuthService],
 })

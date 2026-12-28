@@ -1,7 +1,8 @@
-import { isReservedRoleName } from '../../common/platform';
-import { Injectable } from '@nestjs/common';
+import { isPlatformEmail, isReservedRoleName } from '../../common/platform';
+import { evictAuthUser } from '../auth/auth-cache';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In } from 'typeorm';
+import { Repository, In, Raw } from 'typeorm';
 import { User } from './user.entity';
 import { Role } from '../access-control/role.entity';
 import { Permission } from '../access-control/permission.entity';
@@ -49,10 +50,19 @@ export class UserService {
 
   // FIND BY EMAIL
   async findByEmail(email: string): Promise<User | null> {
-    return this.userRepository.findOne({
-      where: { email },
-      relations: ['company', 'companies', 'roles', 'roles.permissions', 'permissions'],
+    const typed = String(email || '').trim();
+    // An empty filter would make the database return the first user it has.
+    if (!typed) return null;
+    const relations = ['company', 'companies', 'roles', 'roles.permissions', 'permissions'];
+    const exact = await this.userRepository.findOne({ where: { email: typed }, relations });
+    if (exact) return exact;
+    // Phones capitalise the first letter; the address is still the same person.
+    const close = await this.userRepository.find({
+      where: { email: Raw((column) => `LOWER(${column}) = :email`, { email: typed.toLowerCase() }) },
+      relations,
+      take: 2,
     });
+    return close.length === 1 ? close[0] : null;
   }
 
   // FIND BY ID
@@ -68,36 +78,52 @@ export class UserService {
     const user = await this.findById(id);
     if (!user) throw new Error('User not found');
 
+    this.checkEmailChange(user, data.email);
     Object.assign(user, data);
-    const saved = await this.userRepository.save(user);
+    const saved = await this.saveUser(user);
     if (data.password) await revokeBiometricsForUser(this.biometricRepo, id);
     return saved;
   }
 
   // SAVE USER (for employee.service calls)
   async saveUser(user: User): Promise<User> {
-    return this.userRepository.save(user);
+    const saved = await this.userRepository.save(user);
+    evictAuthUser(saved.id); // new roles, permissions or password apply at once
+    return saved;
+  }
+
+  private checkEmailChange(user: User, next?: string) {
+    if (!next || next.trim().toLowerCase() === user.email.toLowerCase()) return;
+    if (isPlatformEmail(next)) {
+      throw new BadRequestException('This email cannot be used. Please choose another one.');
+    }
   }
 
   // SAFE PROFILE UPDATE
+  /**
+   * What people may change about themselves. Anything else in the body (roles,
+   * permissions, companies, isActive…) is ignored.
+   */
   async updateProfile(userId: string, data: Partial<User>): Promise<User> {
-    console.log("aerxtcyvubinim", data);
     const user = await this.findById(userId);
-    if (!user) throw new Error('User not found');
+    if (!user) throw new NotFoundException('User not found');
 
-    delete data.password;
-    delete data.roles;
-    delete data.company;
+    const text = (value: any) => (typeof value === 'string' ? value.trim() : '');
+    if (text(data?.firstName)) user.firstName = text(data.firstName);
+    if (typeof data?.lastName === 'string') user.lastName = text(data.lastName);
+    if (typeof data?.phone === 'string') user.phone = text(data.phone);
 
-    // Check for email conflicts
-    if (data.email && data.email !== user.email) {
-      const existing = await this.findByEmail(data.email);
-      if (existing) throw new Error('Email already exists');
+    const email = text(data?.email).toLowerCase();
+    if (email && email !== user.email.toLowerCase()) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new BadRequestException('Enter a valid email address.');
+      }
+      this.checkEmailChange(user, email);
+      if (await this.findByEmail(email)) throw new ConflictException('Email already exists');
+      user.email = email;
     }
 
-    Object.assign(user, data);
-
-    return this.userRepository.save(user);
+    return this.saveUser(user);
   }
 
   // FIND ROLES BY IDS
@@ -159,7 +185,7 @@ export class UserService {
     if (!hasRole) {
       if (!user.roles) user.roles = [];
       user.roles.push(role);
-      await this.userRepository.save(user);
+      await this.saveUser(user);
     }
 
     return user;

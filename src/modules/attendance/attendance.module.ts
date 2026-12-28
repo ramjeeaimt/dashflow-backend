@@ -8,6 +8,7 @@ import { AttendanceController } from './attendance.controller';
 
 import { LeavesModule } from '../leaves/leaves.module';
 
+import { HrModule } from '../hr/hr.module';
 import { EmployeeModule } from '../employees/employee.module';
 
 import { AccessControlModule } from '../access-control/access-control.module';
@@ -20,6 +21,7 @@ import { MailModule } from '../mail/mail.module';
   imports: [
     TypeOrmModule.forFeature([Attendance, AttendanceOuting, Shift, ShiftRosterEntry]),
     LeavesModule,
+    HrModule,
     EmployeeModule,
     AccessControlModule,
     NotificationsModule,

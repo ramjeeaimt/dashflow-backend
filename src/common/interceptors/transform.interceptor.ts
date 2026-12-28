@@ -4,9 +4,16 @@ import {
   ExecutionContext,
   CallHandler,
   Logger,
+  SetMetadata,
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { tap, map } from 'rxjs/operators';
+
+const SECRET_FIELDS = new Set(['password', 'newPassword', 'otp', 'secret', 'token']);
+
+const RAW_RESPONSE = 'rawResponse';
+/** For endpoints whose reply format is fixed by an outside protocol (JSON-RPC). */
+export const RawResponse = () => SetMetadata(RAW_RESPONSE, true);
 
 export interface Response<T> {
   data: T;
@@ -31,9 +38,11 @@ export class TransformInterceptor<T>
     const { method, originalUrl, body, params, query } = request;
     const startTime = Date.now();
 
-    // Log Request with Body (mask passwords)
+    // Log Request with Body (mask secrets)
     const sanitizedBody = body && typeof body === 'object'
-      ? { ...body, ...(body.password ? { password: '***' } : {}) }
+      ? Object.fromEntries(
+          Object.entries(body).map(([key, value]) => [key, value && SECRET_FIELDS.has(key) ? '***' : value]),
+        )
       : body;
 
     this.logger.log('\n' + JSON.stringify({ 
@@ -55,11 +64,11 @@ export class TransformInterceptor<T>
           responseTimeMs: responseTime, 
         }, null, 2));
       }),
-      map((data) => ({
-        data,
-        statusCode: response.statusCode,
-        message: 'Success',
-      })),
+      map((data) =>
+        Reflect.getMetadata(RAW_RESPONSE, context.getHandler())
+          ? data
+          : { data, statusCode: response.statusCode, message: 'Success' },
+      ),
     );
   }
 }

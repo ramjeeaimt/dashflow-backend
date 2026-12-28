@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Request,
@@ -36,14 +37,14 @@ export class ProjectChatController {
 
   @Get('projects/:projectId')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async project(@Param('projectId') projectId: string, @Request() req: any) {
+  async project(@Param('projectId', ParseUUIDPipe) projectId: string, @Request() req: any) {
     return this.chat.projectInfo(projectId, await this.chat.actor(req.user));
   }
 
   @Get('projects/:projectId/messages')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
   async list(
-    @Param('projectId') projectId: string,
+    @Param('projectId', ParseUUIDPipe) projectId: string,
     @Query('before') before: string,
     @Query('limit') limit: string,
     @Request() req: any,
@@ -53,13 +54,13 @@ export class ProjectChatController {
 
   @Post('projects/:projectId/messages')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async send(@Param('projectId') projectId: string, @Body() body: any, @Request() req: any) {
+  async send(@Param('projectId', ParseUUIDPipe) projectId: string, @Body() body: any, @Request() req: any) {
     return this.chat.send(projectId, await this.chat.actor(req.user), body);
   }
 
   @Delete('messages/:id')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  async remove(@Param('id') id: string, @Request() req: any) {
+  async remove(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     return this.chat.remove(id, await this.chat.actor(req.user));
   }
 

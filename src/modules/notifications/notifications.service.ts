@@ -148,7 +148,7 @@ export class NotificationsService implements OnModuleInit {
     private async sendPushNotifications(userIds: string[], title: string, message: string, metadata: any = {}) {
         // One IN() query for all recipients instead of one query per user
         const userTokens = userIds.length
-            ? await this.fcmTokenRepo.find({ where: { userId: In(userIds) } })
+            ? await this.fcmTokenRepo.find({ where: { userId: In(userIds), user: { isActive: true } } })
             : [];
         const tokens: string[] = userTokens.map(t => t.token);
 
@@ -300,7 +300,7 @@ export class NotificationsService implements OnModuleInit {
         data: Record<string, string>,
     ): Promise<void> {
         if (!userIds.length) return;
-        const rows = await this.fcmTokenRepo.find({ where: { userId: In(userIds) } });
+        const rows = await this.fcmTokenRepo.find({ where: { userId: In(userIds), user: { isActive: true } } });
         const payload: Record<string, string> = { ...data, title, body };
         const android = rows.filter((row) => row.platform === 'android').map((row) => row.token);
         const others = rows.filter((row) => row.platform !== 'android').map((row) => row.token);

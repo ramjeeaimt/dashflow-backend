@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
@@ -13,10 +14,15 @@ import {
   ChatMessage,
 } from './team-chat.entities';
 import { Employee } from '../employees/employee.entity';
+import { User } from '../users/user.entity';
+import { hasLeft, isUuid } from '../projects/tasks.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 
+const PAGE_SIZE = 200;
+const MAX_TEXT = 8000;
+
 @Injectable()
-export class TeamChatService {
+export class TeamChatService implements OnModuleInit {
   constructor(
     @InjectRepository(ChatChannel)
     private readonly channelRepo: Repository<ChatChannel>,
@@ -26,12 +32,102 @@ export class TeamChatService {
     private readonly messageRepo: Repository<ChatMessage>,
     @InjectRepository(Employee)
     private readonly employeeRepo: Repository<Employee>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
     private readonly gateway: NotificationsGateway,
   ) {}
+
+  onModuleInit() {
+    this.gateway.useChannelRule((channelId, user) => this.canRead(channelId, user));
+  }
 
   private displayName(user: any): string {
     const full = `${user?.firstName || ''} ${user?.lastName || ''}`.trim();
     return full || user?.name || user?.email || 'Teammate';
+  }
+
+  /**
+   * Everyone linked to the company: employees, plus admins without an employee
+   * record. `active` is false for people who left or whose login is off.
+   */
+  private async people(companyId: string) {
+    const [users, employees] = await Promise.all([
+      this.userRepo
+        .createQueryBuilder('u')
+        .leftJoin('u.company', 'main')
+        .leftJoin('u.companies', 'extra')
+        .where('main.id = :companyId OR extra.id = :companyId', { companyId })
+        .getMany(),
+      this.employeeRepo.find({ where: { companyId }, relations: ['user', 'designation'] }),
+    ]);
+    const byId = new Map<string, any>(users.map((u) => [u.id, u]));
+    const jobs = new Map<string, Employee[]>();
+    for (const e of employees) {
+      if (!e.user?.id) continue;
+      byId.set(e.user.id, e.user);
+      jobs.set(e.user.id, [...(jobs.get(e.user.id) || []), e]);
+    }
+    return [...byId.values()].map((u) => {
+      const mine = jobs.get(u.id) || [];
+      const current = mine.find((e) => !hasLeft(e));
+      return {
+        id: u.id as string,
+        name: this.displayName(u),
+        email: (u.email as string) || null,
+        avatar: (current?.avatar as string) || null,
+        designation: current?.designation?.name || null,
+        active: u.isActive !== false && (!mine.length || !!current),
+      };
+    });
+  }
+
+  /** Of these user ids, the ones who work in this company today. */
+  private async onlyColleagues(companyId: string, userIds: unknown): Promise<string[]> {
+    const wanted = new Set((Array.isArray(userIds) ? userIds : []).map(String));
+    if (!wanted.size) return [];
+    return (await this.people(companyId)).filter((p) => p.active && wanted.has(p.id)).map((p) => p.id);
+  }
+
+  /** A login shared with another company must not open the chat of one they left. */
+  private async assertWorksHere(companyId: string, userId: string): Promise<void> {
+    const mine = await this.employeeRepo.find({ where: { companyId, userId } });
+    if (mine.length && mine.every(hasLeft)) {
+      throw new ForbiddenException('You no longer work in this company.');
+    }
+  }
+
+  /** Used by the live socket before someone enters a channel. */
+  private async canRead(channelId: string, user: any): Promise<boolean> {
+    if (!isUuid(channelId) || !user?.company?.id) return false;
+    try {
+      await this.assertAccess(user.company.id, channelId, user.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Replies hang off the first message of a thread in the same channel. */
+  private async threadRoot(channelId: string, parentId: string): Promise<string> {
+    const parent = isUuid(parentId)
+      ? await this.messageRepo.findOne({ where: { id: parentId, channelId, isDeleted: false } })
+      : null;
+    if (!parent) throw new NotFoundException('The message you are replying to is gone.');
+    return parent.parentId || parent.id;
+  }
+
+  /** Only web links are kept, so a "file" can never be a script. */
+  private cleanAttachments(raw: unknown): ChatAttachment[] {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((a) => typeof a?.url === 'string' && /^https:\/\//i.test(a.url))
+      .slice(0, 10)
+      .map((a) => ({
+        url: a.url,
+        name: String(a.name || 'file').slice(0, 200),
+        mimeType: String(a.mimeType || 'application/octet-stream').slice(0, 120),
+        size: Number(a.size) || 0,
+      }));
   }
 
   private async ensureDefaultChannels(companyId: string, userId: string) {
@@ -65,40 +161,19 @@ export class TeamChatService {
 
   async getBootstrap(companyId: string, user: any) {
     const userId = user.id;
+    await this.assertWorksHere(companyId, userId);
     await this.ensureDefaultChannels(companyId, userId);
 
-    const [allChannels, myMemberships, employees] = await Promise.all([
+    const [allChannels, myMemberships, people] = await Promise.all([
       this.channelRepo.find({ where: { companyId }, order: { createdAt: 'ASC' } }),
       this.memberRepo.find({ where: { userId } }),
-      this.employeeRepo.find({
-        where: { companyId },
-        relations: ['user', 'designation'],
-      }),
+      this.people(companyId),
     ]);
 
     const memberChannelIds = new Set(myMemberships.map((m) => m.channelId));
     const membershipByChannel = new Map(myMemberships.map((m) => [m.channelId, m]));
 
-    const userMap = new Map<string, { id: string; name: string; email: string | null; avatar: string | null; designation: string | null }>();
-    for (const e of employees) {
-      if (!e.user?.id) continue;
-      userMap.set(e.user.id, {
-        id: e.user.id,
-        name: this.displayName(e.user),
-        email: e.user.email || null,
-        avatar: (e.user as any)?.avatar || (e.user as any)?.profileImage || null,
-        designation: e.designation?.name || null,
-      });
-    }
-    if (!userMap.has(userId)) {
-      userMap.set(userId, {
-        id: userId,
-        name: this.displayName(user),
-        email: user?.email || null,
-        avatar: user?.avatar || null,
-        designation: null,
-      });
-    }
+    const userMap = new Map(people.map((p) => [p.id, p]));
 
     const visibleChannels = allChannels.filter(
       (c) => c.type === 'public' || memberChannelIds.has(c.id),
@@ -109,12 +184,14 @@ export class TeamChatService {
       ? await this.memberRepo.find({ where: { channelId: In(dmChannelIds) } })
       : [];
 
+    // A newcomer should not see years of old messages counted as unread.
+    const joinedAt = user.createdAt ? new Date(user.createdAt) : new Date(0);
     const channels: any[] = [];
     const dms: any[] = [];
 
     for (const ch of visibleChannels) {
       const membership = membershipByChannel.get(ch.id);
-      const lastReadAt = membership?.lastReadAt || new Date(0);
+      const lastReadAt = membership?.lastReadAt || joinedAt;
       const unreadCount = await this.messageRepo
         .createQueryBuilder('m')
         .where('m.channelId = :cid', { cid: ch.id })
@@ -153,7 +230,11 @@ export class TeamChatService {
     return {
       channels,
       dms,
-      members: Array.from(userMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+      // People who left stay named in old conversations but cannot be picked.
+      members: people
+        .filter((p) => p.active)
+        .map(({ active, ...person }) => person)
+        .sort((a, b) => a.name.localeCompare(b.name)),
     };
   }
 
@@ -171,6 +252,8 @@ export class TeamChatService {
     if (!cleanName) throw new BadRequestException('Channel name is required.');
 
     const type = body?.type === 'private' ? 'private' : 'public';
+    await this.assertWorksHere(companyId, user.id);
+    const invited = await this.onlyColleagues(companyId, body?.memberIds);
     const ch = await this.channelRepo.save(
       this.channelRepo.create({
         companyId,
@@ -181,7 +264,7 @@ export class TeamChatService {
       }),
     );
 
-    const uniqueMembers = new Set<string>([user.id, ...(Array.isArray(body?.memberIds) ? body.memberIds : [])]);
+    const uniqueMembers = new Set<string>([user.id, ...invited]);
     await this.memberRepo.save(
       Array.from(uniqueMembers).map((uid) =>
         this.memberRepo.create({
@@ -201,11 +284,15 @@ export class TeamChatService {
 
   async openDm(companyId: string, user: any, targetUserId: string) {
     if (!targetUserId) throw new BadRequestException('targetUserId is required.');
+    await this.assertWorksHere(companyId, user.id);
     const sorted = [user.id, targetUserId].sort();
     const dmKey = `${sorted[0]}:${sorted[1]}`;
 
     let existing = await this.channelRepo.findOne({ where: { companyId, type: 'dm', dmKey } });
     if (existing) return existing;
+    if (targetUserId !== user.id && !(await this.onlyColleagues(companyId, [targetUserId])).length) {
+      throw new NotFoundException('That person is not in your company.');
+    }
 
     const ch = await this.channelRepo.save(
       this.channelRepo.create({
@@ -236,6 +323,7 @@ export class TeamChatService {
   private async assertAccess(companyId: string, channelId: string, userId: string) {
     const ch = await this.channelRepo.findOne({ where: { id: channelId, companyId } });
     if (!ch) throw new NotFoundException('Channel not found.');
+    await this.assertWorksHere(companyId, userId);
     const member = await this.memberRepo.findOne({ where: { channelId, userId } });
     if (ch.type !== 'public' && !member) {
       throw new ForbiddenException('You are not a member of this channel.');
@@ -245,9 +333,14 @@ export class TeamChatService {
 
   async addMembers(companyId: string, channelId: string, userId: string, userIds: string[]) {
     const { ch } = await this.assertAccess(companyId, channelId, userId);
+    if (ch.type === 'dm') {
+      // Anyone added would be able to read everything the two already wrote.
+      throw new BadRequestException('A direct message is between two people. Create a private channel instead.');
+    }
+    const colleagues = await this.onlyColleagues(companyId, userIds);
     const existing = await this.memberRepo.find({ where: { channelId } });
     const existingSet = new Set(existing.map((m) => m.userId));
-    const toAdd = (userIds || []).filter((uid) => uid && !existingSet.has(uid));
+    const toAdd = colleagues.filter((uid) => !existingSet.has(uid));
     if (toAdd.length > 0) {
       await this.memberRepo.save(
         toAdd.map((uid) =>
@@ -270,7 +363,7 @@ export class TeamChatService {
     companyId: string,
     channelId: string,
     userId: string,
-    opts?: { parentId?: string; search?: string },
+    opts?: { parentId?: string; search?: string; before?: string },
   ) {
     const { member } = await this.assertAccess(companyId, channelId, userId);
 
@@ -283,6 +376,7 @@ export class TeamChatService {
       await this.memberRepo.update({ id: member.id }, { lastReadAt: new Date() });
     }
 
+    if (opts?.parentId && !isUuid(opts.parentId)) return [];
     const qb = this.messageRepo
       .createQueryBuilder('m')
       .where('m.channelId = :channelId', { channelId })
@@ -298,7 +392,11 @@ export class TeamChatService {
       qb.andWhere('LOWER(m.content) LIKE :q', { q: `%${opts.search.trim().toLowerCase()}%` });
     }
 
-    const messages = await qb.orderBy('m.createdAt', 'ASC').take(200).getMany();
+    const before = opts?.before ? new Date(opts.before) : null;
+    if (before && !Number.isNaN(before.getTime())) qb.andWhere('m.createdAt < :before', { before: before.toISOString() });
+
+    // The newest page, shown oldest first. Pass `before` for the page above it.
+    const messages = (await qb.orderBy('m.createdAt', 'DESC').take(PAGE_SIZE).getMany()).reverse();
 
     // Thread reply counts for top-level messages
     let replyCounts = new Map<string, number>();
@@ -330,6 +428,12 @@ export class TeamChatService {
     body: { content?: string; parentId?: string | null; attachments?: ChatAttachment[] },
   ) {
     const { ch, member } = await this.assertAccess(companyId, channelId, user.id);
+    if (ch.type === 'dm' && ch.dmKey) {
+      const peer = ch.dmKey.split(':').find((id) => id !== user.id);
+      if (peer && !(await this.onlyColleagues(companyId, [peer])).length) {
+        throw new ForbiddenException('This person is no longer in your company.');
+      }
+    }
     if (!member) {
       await this.memberRepo.save(
         this.memberRepo.create({ channelId, userId: user.id, role: 'member', lastReadAt: new Date() }),
@@ -337,10 +441,13 @@ export class TeamChatService {
     }
 
     const content = String(body?.content || '').trim();
-    const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
+    if (content.length > MAX_TEXT) throw new BadRequestException(`Messages can be up to ${MAX_TEXT} characters.`);
+    const attachments = this.cleanAttachments(body?.attachments);
     if (!content && attachments.length === 0) {
       throw new BadRequestException('Message content or attachment is required.');
     }
+
+    const parentId = body?.parentId ? await this.threadRoot(channelId, body.parentId) : null;
 
     const saved = await this.messageRepo.save(
       this.messageRepo.create({
@@ -349,7 +456,7 @@ export class TeamChatService {
         senderUserId: user.id,
         senderName: this.displayName(user),
         senderAvatar: user?.avatar || user?.profileImage || null,
-        parentId: body?.parentId || null,
+        parentId,
         content,
         attachments: attachments.length ? attachments : null,
         reactions: {},
@@ -397,6 +504,7 @@ export class TeamChatService {
       }
       const next = String(body.content).trim();
       if (!next) throw new BadRequestException('Message content cannot be empty.');
+      if (next.length > MAX_TEXT) throw new BadRequestException(`Messages can be up to ${MAX_TEXT} characters.`);
       msg.content = next;
       msg.isEdited = true;
     }
@@ -418,6 +526,7 @@ export class TeamChatService {
   async deleteMessage(companyId: string, messageId: string, user: any) {
     const msg = await this.messageRepo.findOne({ where: { id: messageId, companyId, isDeleted: false } });
     if (!msg) throw new NotFoundException('Message not found.');
+    await this.assertAccess(companyId, msg.channelId, user.id);
     if (msg.senderUserId !== user.id) {
       throw new ForbiddenException('You can only delete your own messages.');
     }

@@ -80,12 +80,19 @@ export class WFHRequestsService {
       .leftJoinAndSelect('employee.user', 'user')
       .orderBy('wfh.createdAt', 'DESC');
 
-    if (filters?.employeeId) {
-      query.andWhere('employee.userId = :userId', { userId: filters.employeeId });
+    if (filters?.companyId) {
+      query.andWhere('employee.companyId = :companyId', { companyId: filters.companyId });
+    }
+
+    if (filters?.employeeIds) {
+      if (!filters.employeeIds.length) return [];
+      query.andWhere('wfh.employeeId IN (:...employeeIds)', { employeeIds: filters.employeeIds });
     }
 
     if (filters?.status) {
-      query.andWhere('wfh.status = :status', { status: filters.status });
+      const status = String(filters.status).toUpperCase();
+      if (!['PENDING', 'APPROVED', 'REJECTED'].includes(status)) return [];
+      query.andWhere('wfh.status = :status', { status });
     }
 
     return query.getMany();

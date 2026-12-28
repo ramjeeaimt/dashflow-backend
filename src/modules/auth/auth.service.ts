@@ -1,4 +1,10 @@
-import { Injectable, BadRequestException, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
@@ -12,7 +18,14 @@ import { UserService } from '../users/user.service';
 import { AccessControlService } from '../access-control/access-control.service';
 import { DesignationService } from '../designations/designation.service';
 import { EmployeeService } from '../employees/employee.service';
-import { isPlatformAdmin } from '../../common/platform';
+import { isPlatformAdmin, isPlatformEmail } from '../../common/platform';
+import { IMPERSONATION_TTL, passwordStamp } from './token.util';
+
+/** Kept inside "sign in as" tokens: who is behind it, and how far they may go. */
+export interface Impersonation {
+  by: string;
+  scope: 'platform' | 'company';
+}
 
 @Injectable()
 export class AuthService {
@@ -27,55 +40,39 @@ export class AuthService {
     private biometricRepo: Repository<BiometricCredential>,
   ) { }
 
-  // ... (validateUser, login, etc. stay same)
-
   async validateUser(email: string, pass: string): Promise<any> {
+    if (typeof email !== 'string' || typeof pass !== 'string' || !email.trim() || !pass) return null;
     const user = await this.userService.findByEmail(email);
-    if (!user) return null;
-
-    // Check password
-    if (await bcrypt.compare(pass, user.password)) {
-      const { password, ...result } = user;
-
-      // Dynamically determine loginRole (Case-insensitive)
-      const isSuperAdmin = user.email === 'admin@difmo.com' ||
-        user.roles?.some(r => r.name?.toUpperCase() === 'SUPER ADMIN');
-
-      // Explicitly allow Pritam as Admin (Bypass DB link issues)
-      const isCompanyAdmin = user.roles?.some(r => r.name?.toUpperCase() === 'ADMIN') ||
-        user.email === 'pritam@difmo.com';
-
-      let loginRole = 'employee';
-      if (isSuperAdmin) loginRole = 'superadmin';
-      else if (isCompanyAdmin) loginRole = 'admin';
-
-      return { ...result, loginRole };
-    }
-
-    return null;
+    if (!user?.password) return null;
+    if (!(await bcrypt.compare(pass, user.password))) return null;
+    return { ...user, loginRole: this.loginRoleOf(user) };
   }
 
-  async login(user: any) {
-    console.log('[AuthService] Generating login response for:', user.email);
-    console.log('[AuthService] User fields:', {
-      id: user.id,
-      email: user.email,
-      firstName: user.firstName,
-      lastName: user.lastName,
-    });
+  /** Which home screen the client opens. Never used to grant access. */
+  private loginRoleOf(user: any): 'superadmin' | 'admin' | 'employee' {
+    const has = (name: string) => user.roles?.some((r: any) => r.name?.trim().toUpperCase() === name);
+    if (user.email === 'admin@difmo.com' || has('SUPER ADMIN')) return 'superadmin';
+    if (user.email === 'pritam@difmo.com' || has('ADMIN')) return 'admin';
+    return 'employee';
+  }
 
+  /**
+   * The one place a login token is made. `user` must carry its password hash,
+   * so the token stops working when the password changes.
+   */
+  async login(user: any, impersonation?: Impersonation) {
     const payload = {
       username: user.email,
       sub: user.id,
       companyId: user.company?.id,
       roles: user.roles?.map(r => ({ id: r.id, name: r.name })),
       loginRole: user.loginRole,
+      pv: passwordStamp(user.password),
+      ...(impersonation ? { imp: impersonation } : {}),
     };
 
-    console.log(`[AuthService] User: ${user.email}, Roles: ${JSON.stringify(user.roles?.map(r => r.name))}, LoginRole: ${user.loginRole}`);
-
     return {
-      access_token: this.jwtService.sign(payload, { expiresIn: '365d' }),
+      access_token: this.jwtService.sign(payload, impersonation ? { expiresIn: IMPERSONATION_TTL } : {}),
       loginRole: user.loginRole,
       user: {
         id: user.id,
@@ -93,16 +90,27 @@ export class AuthService {
     };
   }
 
-  async impersonate(userId: string) {
+  /** `company` pins the session to that workspace instead of the person's main one. */
+  async impersonate(userId: string, impersonation: Impersonation, company?: any) {
     const user = await this.userService.findById(userId);
     if (!user) {
-      throw new Error('User not found');
+      throw new NotFoundException('User not found');
     }
-    return this.login({ ...user, loginRole: 'employee' });
+    return this.login(
+      { ...user, company: company || user.company, loginRole: this.loginRoleOf(user) },
+      impersonation,
+    );
+  }
+
+  /** Who is behind a "sign in as" session, or null for a normal login. */
+  impersonationOf(authorization?: string): Impersonation | null {
+    const token = String(authorization || '').replace(/^Bearer\s+/i, '');
+    const payload: any = token ? this.jwtService.decode(token) : null;
+    return payload?.imp || null;
   }
 
   // Change own password (admin or any logged-in user)
-  async changeOwnPassword(userId: string, newPassword: string) {
+  async changeOwnPassword(userId: string, newPassword: string, activeCompany?: any) {
     const user = await this.userService.findById(userId);
     if (!user) {
       throw new Error('User not found');
@@ -112,7 +120,13 @@ export class AuthService {
     await this.userService.saveUser(user);
     // A new password signs every phone out of biometric login.
     await revokeBiometricsForUser(this.biometricRepo, userId);
-    return { message: 'Password updated successfully' };
+    // Every other login ends here; this one carries on with the new token.
+    const session = await this.login({
+      ...user,
+      company: activeCompany || user.company,
+      loginRole: this.loginRoleOf(user),
+    });
+    return { message: 'Password updated successfully', access_token: session.access_token };
   }
 
   /** Record this phone's Face ID or fingerprint. The biometric itself stays on the phone. */
@@ -197,22 +211,13 @@ export class AuthService {
       );
     }
 
-    const isSuperAdmin =
-      user.email === 'admin@difmo.com' ||
-      user.roles?.some((r) => r.name?.toUpperCase() === 'SUPER ADMIN');
-    const isCompanyAdmin =
-      user.roles?.some((r) => r.name?.toUpperCase() === 'ADMIN') ||
-      user.email === 'pritam@difmo.com';
-    let loginRole = 'employee';
-    if (isSuperAdmin) loginRole = 'superadmin';
-    else if (isCompanyAdmin) loginRole = 'admin';
-
     row.lastUsedAt = new Date();
     await this.biometricRepo.save(row);
-    return this.login({ ...user, loginRole });
+    return this.login({ ...user, loginRole: this.loginRoleOf(user) });
   }
 
-  private flattenPermissions(user: any) {
+  /** Everything the user may do, from their roles and their own extra permissions. */
+  flattenPermissions(user: any) {
     const permissions = new Set<string>();
     const result: any[] = [];
 
@@ -253,20 +258,26 @@ export class AuthService {
     return result;
   }
 
-  async switchCompany(userId: string, companyId: string) {
+  async switchCompany(userId: string, companyId: string, impersonation?: Impersonation | null) {
     const user = await this.userService.findById(userId);
-    if (!user) throw new Error('User not found');
+    if (!user) throw new UnauthorizedException('User not found');
+    if (impersonation?.scope === 'company') {
+      throw new ForbiddenException('Return to your own account before switching workspace.');
+    }
 
-    // Check access: user can switch to their primary company OR any extra company
-    const hasPrimary = user.company?.id === companyId;
-    const hasExtra = user.companies?.some(c => c.id === companyId);
-    if (!hasPrimary && !hasExtra) throw new Error('Access denied to this company');
-    const targetCompany = hasPrimary
-      ? user.company
-      : user.companies.find(c => c.id === companyId);
+    // Their main company, or any extra one they were added to.
+    const target: any =
+      companyId && [user.company, ...(user.companies || [])].find((c) => c?.id === companyId);
+    if (!target) throw new ForbiddenException('You do not have access to this workspace.');
+    // Entering a suspended workspace would lock them out of switching back.
+    if (!isPlatformAdmin(user) && (target.status === 'blocked' || target.isDeleted)) {
+      throw new ForbiddenException('This workspace has been suspended. Please contact support.');
+    }
 
-    const isAdmin = user.roles?.some(r => ['Admin', 'ADMIN', 'Super Admin'].includes(r.name));
-    return this.login({ ...user, company: targetCompany, loginRole: isAdmin ? 'admin' : 'employee' });
+    return this.login(
+      { ...user, company: target, loginRole: this.loginRoleOf(user) },
+      impersonation || undefined,
+    );
   }
 
   async getMyWorkspaces(userId: string) {
@@ -310,16 +321,6 @@ export class AuthService {
     const filtered = companies.filter(Boolean);
     console.log(`[AuthService] Returning ${filtered.length} workspaces`);
 
-    if (filtered.length === 0) {
-      return [{
-        id: 'dummy',
-        name: 'Sample Company (DEBUG)',
-        industry: 'Testing',
-        totalEmployees: 0,
-        totalDepartments: 0
-      }];
-    }
-
     return filtered;
   }
 
@@ -356,6 +357,10 @@ export class AuthService {
     const email = (data.email || '').trim().toLowerCase();
     if (!email || !data.password || !data.firstName?.trim() || !data.lastName?.trim()) {
       throw new BadRequestException('Name, email, and password are required.');
+    }
+
+    if (isPlatformEmail(email)) {
+      throw new BadRequestException('This email cannot be used. Please choose another one.');
     }
 
     const emailCheck = await this.checkEmailAvailable(email);
@@ -491,7 +496,6 @@ export class AuthService {
 
   /** Full one-shot register (kept for compatibility). Prefer step APIs. */
   async register(data: any) {
-    console.log('Registering with data:', JSON.stringify(data));
     try {
       const account = await this.registerAccount({
         email: data.email,

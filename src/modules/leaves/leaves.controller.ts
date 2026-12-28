@@ -11,6 +11,7 @@ import {
   Request,
   ForbiddenException,
   BadRequestException,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { LeavesService } from './leaves.service';
 import { CreateLeaveDto, UpdateLeaveStatusDto } from './dto/create-leave.dto';
@@ -27,37 +28,40 @@ export class LeavesController {
 
   /** HR, or anyone allowed to manage leave. */
   private isLeaveAdmin(user: any) {
-    return this.hr.isHr(user) || this.hr.can(user, 'update', 'leave');
+    return this.hr.managesRecords(user, 'leave');
   }
 
   /** Leave admins may act on anyone; everyone else only on their own leave. */
   private async assertOwnOrHr(user: any, leaveEmployeeId: string) {
-    if (this.isLeaveAdmin(user)) return;
-    const me = await this.hr.me(user);
-    if (!me || (me.id !== leaveEmployeeId && me.userId !== leaveEmployeeId)) {
-      throw new ForbiddenException('You can only manage your own leave');
-    }
+    return this.hr.editableEmployee(user, leaveEmployeeId, 'leave');
   }
 
   @Post()
   async create(@Request() req: any, @Body() createLeaveDto: CreateLeaveDto) {
-    await this.assertOwnOrHr(req.user, createLeaveDto.employeeId);
+    createLeaveDto.employeeId = (await this.assertOwnOrHr(req.user, createLeaveDto.employeeId)).id;
     return this.leavesService.create(createLeaveDto);
   }
 
   @Get()
-  findAll(@Query() query: any, @Request() req: any) {
-    const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
-    if (!isSuperAdmin && user?.company?.id) {
-      query.companyId = user.company.id;
+  async findAll(@Query() query: any, @Request() req: any) {
+    const { status, startDate, endDate, employeeId } = query;
+    const scope = await this.hr.recordScope(req.user, 'leave', query.companyId);
+    const filters: any = { status, startDate, endDate, ...scope };
+    if (employeeId) {
+      // An admin account may have no employee record, so nothing to show yet
+      if (employeeId === req.user.id && !(await this.hr.findEmployee(employeeId, scope.companyId))) return [];
+      filters.employeeIds = [(await this.hr.viewableEmployee(req.user, employeeId, 'leave')).id];
     }
-    return this.leavesService.findAll(query);
+    const leaves = await this.leavesService.findAll(filters);
+    return scope.employeeIds ? leaves.map((l) => this.hr.briefRecord(l)) : leaves;
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.leavesService.findOne(id);
+  async findOne(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    const leave = await this.leavesService.findOne(id);
+    await this.hr.viewableEmployee(req.user, leave.employeeId, 'leave');
+    const scope = await this.hr.recordScope(req.user, 'leave');
+    return scope.employeeIds ? this.hr.briefRecord(leave) : leave;
   }
 
   // Final decision: HR only. Reporting managers give their first-level

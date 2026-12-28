@@ -1,6 +1,12 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Request, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { CONNECTOR_SCOPES, ConnectorsService } from './connectors.service';
+import { ConnectorsService } from './connectors.service';
+
+const companyOf = (req: any): string => {
+  const id = req.user?.company?.id;
+  if (!id) throw new BadRequestException('Your account is not linked to a company.');
+  return id;
+};
 
 @Controller('connectors')
 @UseGuards(JwtAuthGuard)
@@ -8,42 +14,42 @@ export class ConnectorsController {
   constructor(private readonly service: ConnectorsService) {}
 
   @Get('scopes')
-  getScopes() {
-    return CONNECTOR_SCOPES;
+  getScopes(@Request() req: any) {
+    return this.service.scopesFor(req.user);
   }
 
   @Get('policy')
   getPolicy(@Request() req: any) {
-    return this.service.getPolicy(req.user.company.id);
+    return this.service.getPolicy(companyOf(req), req.user);
   }
 
   @Patch('policy')
   updatePolicy(@Body() body: any, @Request() req: any) {
-    return this.service.updatePolicy(req.user.company.id, req.user, body);
+    return this.service.updatePolicy(companyOf(req), req.user, body);
   }
 
   @Get('tokens')
   listTokens(@Request() req: any) {
-    return this.service.listTokens(req.user.company.id, req.user);
+    return this.service.listTokens(companyOf(req), req.user);
   }
 
   @Post('tokens')
   createToken(@Body() body: any, @Request() req: any) {
-    return this.service.createToken(req.user.company.id, req.user, body);
+    return this.service.createToken(companyOf(req), req.user, body);
   }
 
   @Patch('tokens/:id')
-  updateToken(@Param('id') id: string, @Body() body: any, @Request() req: any) {
-    return this.service.updateToken(req.user.company.id, req.user, id, body);
+  updateToken(@Param('id', ParseUUIDPipe) id: string, @Body() body: any, @Request() req: any) {
+    return this.service.updateToken(companyOf(req), req.user, id, body);
   }
 
   @Delete('tokens/:id')
-  revokeToken(@Param('id') id: string, @Request() req: any) {
-    return this.service.revokeToken(req.user.company.id, req.user, id);
+  revokeToken(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.service.revokeToken(companyOf(req), req.user, id);
   }
 
   @Get('logs')
   listAuditLogs(@Request() req: any) {
-    return this.service.listAuditLogs(req.user.company.id, req.user);
+    return this.service.listAuditLogs(companyOf(req), req.user);
   }
 }

@@ -1,35 +1,81 @@
-import { Controller, Get, Post, Body, Patch, Param, Query, UseGuards, Delete } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  ForbiddenException,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+  Request,
+  UseGuards,
+} from '@nestjs/common';
 import { WFHRequestsService } from './wfh-requests.service';
 import { CreateWFHRequestDto, UpdateWFHRequestStatusDto } from './dto/wfh-request.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { HrContext } from '../hr/hr.common';
 
+/** Work-from-home requests follow the same access rules as leave. */
 @Controller('wfh-requests')
 @UseGuards(JwtAuthGuard)
 export class WFHRequestsController {
-  constructor(private readonly wfhRequestsService: WFHRequestsService) { }
+  constructor(
+    private readonly wfhRequestsService: WFHRequestsService,
+    private readonly hr: HrContext,
+  ) { }
 
   @Post()
-  create(@Body() createDto: CreateWFHRequestDto) {
+  async create(@Body() createDto: CreateWFHRequestDto, @Request() req: any) {
+    createDto.employeeId = (await this.hr.editableEmployee(req.user, createDto.employeeId, 'leave')).id;
     return this.wfhRequestsService.create(createDto);
   }
 
   @Get()
-  findAll(@Query() filters: any) {
-    return this.wfhRequestsService.findAll(filters);
+  async findAll(@Query() query: any, @Request() req: any) {
+    const { status, employeeId } = query;
+    const scope = await this.hr.recordScope(req.user, 'leave', query.companyId);
+    const filters: any = { status, ...scope };
+    if (employeeId) {
+      // An admin account may have no employee record, so nothing to show yet
+      if (employeeId === req.user.id && !(await this.hr.findEmployee(employeeId, scope.companyId))) return [];
+      filters.employeeIds = [(await this.hr.viewableEmployee(req.user, employeeId, 'leave')).id];
+    }
+    const requests = await this.wfhRequestsService.findAll(filters);
+    return scope.employeeIds ? requests.map((r) => this.hr.briefRecord(r)) : requests;
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.wfhRequestsService.findOne(id);
+  async findOne(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    const request = await this.wfhRequestsService.findOne(id);
+    await this.hr.viewableEmployee(req.user, request.employeeId, 'leave');
+    const scope = await this.hr.recordScope(req.user, 'leave');
+    return scope.employeeIds ? this.hr.briefRecord(request) : request;
   }
 
   @Patch(':id/status')
-  updateStatus(@Param('id') id: string, @Body() updateDto: UpdateWFHRequestStatusDto) {
+  async updateStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() updateDto: UpdateWFHRequestStatusDto,
+    @Request() req: any,
+  ) {
+    if (!this.hr.managesRecords(req.user, 'leave')) {
+      throw new ForbiddenException('Only HR or a manager can approve or reject work from home');
+    }
+    const request = await this.wfhRequestsService.findOne(id);
+    await this.hr.editableEmployee(req.user, request.employeeId, 'leave');
     return this.wfhRequestsService.updateStatus(id, updateDto);
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
+  async remove(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    const request = await this.wfhRequestsService.findOne(id);
+    await this.hr.editableEmployee(req.user, request.employeeId, 'leave');
+    if (!this.hr.managesRecords(req.user, 'leave') && request.status !== 'PENDING') {
+      throw new BadRequestException('Only a pending request can be withdrawn');
+    }
     return this.wfhRequestsService.delete(id);
   }
 }

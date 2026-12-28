@@ -120,9 +120,16 @@ export class CreateEmployeeDto {
   @IsString()
   @IsOptional()
   endTime?: string;
+
+  // Without these the validation pipe strips the role picked on the form.
+  @IsArray()
+  @IsOptional()
+  roleIds?: string[];
+
+  @IsArray()
+  @IsOptional()
+  permissionIds?: string[];
 }
-
-
 
 export class UpdateEmployeeDto {
   @IsString()

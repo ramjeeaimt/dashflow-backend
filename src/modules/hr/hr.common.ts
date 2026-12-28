@@ -16,6 +16,16 @@ import { HrSettings } from './hr.entities';
 
 export const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whose attendance or leave a person may look at. */
+export interface RecordScope {
+  /** Undefined only for a platform admin who did not pick a company. */
+  companyId?: string;
+  /** Null means everyone in the company. */
+  employeeIds: string[] | null;
+}
+
 export const toIsoDate = (d: Date) => d.toISOString().slice(0, 10);
 /** Today's date in IST, the way the rest of the app counts days. */
 export const todayIst = () => toIsoDate(new Date(Date.now() + 5.5 * 60 * 60 * 1000));
@@ -149,6 +159,89 @@ export class HrContext {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Like `can`, but only when the right covers every record. Everyone holds
+   * `update attendance` for their own row, so `can` alone is true for all staff.
+   */
+  canForAll(user: any, action: string, subject: string) {
+    if (this.isSuperAdmin(user)) return true;
+    return this.abilities
+      .createForUser(user)
+      .rulesFor(action as Action, subject)
+      .some((rule) => !rule.inverted && !rule.conditions);
+  }
+
+  /** May correct other people's attendance or leave. */
+  managesRecords(user: any, subject: 'attendance' | 'leave') {
+    return this.canForAll(user, 'update', 'employee') || this.canForAll(user, 'update', subject);
+  }
+
+  /** Sees every person's attendance or leave in the company. */
+  seesAllRecords(user: any, subject: 'attendance' | 'leave') {
+    return this.managesRecords(user, subject) || this.canForAll(user, 'update', 'payroll');
+  }
+
+  /**
+   * HR, managers and payroll see the whole company. A reporting manager sees
+   * their direct reports, and everyone sees their own records.
+   */
+  async recordScope(user: any, subject: 'attendance' | 'leave', requestedCompanyId?: string): Promise<RecordScope> {
+    if (this.isSuperAdmin(user)) return { companyId: requestedCompanyId || undefined, employeeIds: null };
+    const companyId = user?.company?.id || user?.companyId;
+    if (!companyId) throw new BadRequestException('Your account is not linked to a company');
+    if (this.seesAllRecords(user, subject)) {
+      return { companyId, employeeIds: null };
+    }
+    const me = await this.me(user);
+    return { companyId, employeeIds: me ? [me.id, ...(await this.directReportIds(me.id))] : [] };
+  }
+
+  /** Finds an employee by employee id or user id, in the company given. Includes people who left. */
+  async findEmployee(id: string, companyId?: string): Promise<Employee | null> {
+    if (!UUID.test(String(id || ''))) return null;
+    const scope = companyId ? { companyId } : {};
+    return (
+      (await this.employees.findOne({ where: { id, ...scope } })) ||
+      (await this.employees.findOne({ where: { userId: id, ...scope }, order: { isDeleted: 'ASC' } }))
+    );
+  }
+
+  /** The employee whose records are asked for, or an error if the caller may not see them. */
+  async viewableEmployee(user: any, id: string, subject: 'attendance' | 'leave'): Promise<Employee> {
+    const scope = await this.recordScope(user, subject);
+    const employee = await this.findEmployee(id, scope.companyId);
+    if (!employee) throw new NotFoundException('Employee not found');
+    if (scope.employeeIds && !scope.employeeIds.includes(employee.id)) {
+      throw new ForbiddenException(`You can only see your own ${subject} and your team's`);
+    }
+    return employee;
+  }
+
+  /** The employee whose records are about to change: your own, or anyone's if you manage them. */
+  async editableEmployee(user: any, id: string, subject: 'attendance' | 'leave'): Promise<Employee> {
+    const companyId = this.isSuperAdmin(user) ? undefined : this.companyId(user);
+    const employee = await this.findEmployee(id, companyId);
+    if (!employee) throw new NotFoundException('Employee not found');
+    if (!this.managesRecords(user, subject) && employee.userId !== user.id) {
+      throw new ForbiddenException(`You can only manage your own ${subject}`);
+    }
+    return employee;
+  }
+
+  /** Drops salary, address and the like from the employee attached to a record. */
+  briefRecord<T extends { employee?: any }>(record: T): T {
+    const e = record?.employee;
+    if (!e) return record;
+    const { id, userId, employeeCode, companyId, departmentId, designationId, avatar, user } = e;
+    return {
+      ...record,
+      employee: {
+        id, userId, employeeCode, companyId, departmentId, designationId, avatar,
+        user: user && { id: user.id, firstName: user.firstName, lastName: user.lastName, email: user.email },
+      },
+    };
   }
 
   assertHr(user: any) {

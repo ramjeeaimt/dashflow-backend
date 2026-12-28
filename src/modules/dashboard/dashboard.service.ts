@@ -141,14 +141,20 @@ export class DashboardService {
     };
   }
 
-  async getFeedData(companyId: string, userId?: string) {
+  /** `limit` is set for people who may only see some leave records. */
+  async getFeedData(
+    companyId: string,
+    userId?: string,
+    limit?: { employeeIds: string[]; userId: string } | null,
+  ) {
+    const leaveScope = limit ? { companyId, employeeIds: limit.employeeIds } : { companyId };
     // 1. Fetch live records from DB for company-specific activities.
     // Leaves and audit logs are scoped to the company IN SQL — previously every
     // company's rows were loaded and filtered in JS (and the audit filter never
     // matched because user.company wasn't loaded).
     const [employees, companyLeaves, tasks, auditLogs] = await Promise.all([
       this.employeeService.findAll({ companyId }),
-      this.leavesService.findAll({ companyId }),
+      this.leavesService.findAll(leaveScope),
       this.projectsService.findAllTasksByCompany(companyId),
       this.auditLogService.findRecentForCompany(companyId, 50),
     ]);
@@ -186,6 +192,7 @@ export class DashboardService {
 
     // Map Audit Logs (already company-scoped in SQL)
     const auditActivities = auditLogs
+      .filter(log => !limit || log.user?.id === limit.userId || !/leave|attendance/i.test(log.action))
       .map(log => ({
         id: `audit-${log.id}`,
         type: log.action.toLowerCase().includes('task') ? 'task' : 
@@ -215,7 +222,7 @@ export class DashboardService {
     // query is skipped entirely for the employee view (its result was unused).
     const pendingLeaves = userId
         ? []
-        : await this.leavesService.findAll({ status: 'PENDING', companyId });
+        : await this.leavesService.findAll({ status: 'PENDING', ...leaveScope });
 
     const upcomingEvents = tasks
       .filter((t: any) => {
