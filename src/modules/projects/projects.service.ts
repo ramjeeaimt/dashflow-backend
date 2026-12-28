@@ -179,7 +179,7 @@ export class ProjectsService {
 
   private projectsWithClient() {
     return this.projectRepository.createQueryBuilder('project')
-      .leftJoinAndSelect('project.client', 'client', 'client.companyId = project.companyId');
+      .leftJoinAndSelect('project.client', 'client', '"client"."companyId" = "project"."companyId"');
   }
 
   async findOneProject(id: string): Promise<Project | null> {
