@@ -952,8 +952,8 @@ export class TasksService implements OnModuleInit {
     extra: Record<string, any> = {},
     assigneeMap?: Map<string, Employee>,
   ): any {
-    if (task.assignee && task.assignee.companyId !== task.companyId) task = { ...task, assignee: null };
-    if (task.project && task.project.companyId !== task.companyId) task = { ...task, project: null };
+    const assignee = task.assignee?.companyId === task.companyId ? task.assignee : null;
+    const project = task.project?.companyId === task.companyId ? task.project : null;
     const status = normalizeTaskStatus(task.status) || 'todo';
     const deadline = task.deadline ? new Date(task.deadline) : null;
     const isDone = status === 'done';
@@ -970,7 +970,7 @@ export class TasksService implements OnModuleInit {
     const assigneeIds = this.taskAssigneeIds(task);
     const statuses = task.assigneeStatuses || {};
     const assignees = assigneeIds
-      .map((id) => assigneeMap?.get(id) || (task.assignee?.id === id ? task.assignee : null))
+      .map((id) => assigneeMap?.get(id) || (assignee?.id === id ? assignee : null))
       .filter((e): e is Employee => !!e)
       .map((e) => {
         const st = statuses[e.id];
@@ -982,7 +982,7 @@ export class TasksService implements OnModuleInit {
           respondedAt: st?.respondedAt || null,
         };
       });
-    const firstAssignee = assignees[0] || this.publicAssignee(task.assignee);
+    const firstAssignee = assignees[0] || this.publicAssignee(assignee);
 
     const editable = actor ? this.canEdit(task, actor) : false;
     return {
@@ -990,7 +990,7 @@ export class TasksService implements OnModuleInit {
       assignee: firstAssignee,
       assigneeIds,
       assignees,
-      project: this.publicProject(task.project),
+      project: this.publicProject(project),
       status,
       isMine: !!actor?.employeeId && assigneeIds.includes(actor.employeeId),
       canEdit: editable,
@@ -999,11 +999,11 @@ export class TasksService implements OnModuleInit {
       progress: task.progress ?? 0,
       assigneeName:
         firstAssignee?.name ||
-        (task.assignee?.user
-          ? `${task.assignee.user.firstName || ''} ${task.assignee.user.lastName || ''}`.trim()
+        (assignee?.user
+          ? `${assignee.user.firstName || ''} ${assignee.user.lastName || ''}`.trim()
           : null),
-      assigneeAvatar: firstAssignee?.avatar || task.assignee?.avatar || null,
-      projectName: task.project?.projectName || null,
+      assigneeAvatar: firstAssignee?.avatar || assignee?.avatar || null,
+      projectName: project?.projectName || null,
       daysRemaining,
       isOverdue,
       ...extra,
