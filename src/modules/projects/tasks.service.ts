@@ -87,6 +87,7 @@ const OWNER_ONLY_FIELDS = [
   'estimatedHours',
   'tags',
   'assigneeId',
+  'assigneeIds',
   'projectId',
 ];
 
@@ -100,6 +101,7 @@ const TRACKED_FIELDS: Record<string, string> = {
   deadline: 'due date',
   startDate: 'start date',
   assigneeId: 'assignee',
+  assigneeIds: 'assignees',
   projectId: 'project',
   estimatedHours: 'estimate',
   tags: 'tags',
@@ -202,7 +204,10 @@ export class TasksService {
       query.andWhere('task.projectId = :projectId', { projectId: filters.projectId });
     }
     if (filters.assigneeId) {
-      query.andWhere('task.assigneeId = :assigneeId', { assigneeId: filters.assigneeId });
+      query.andWhere(
+        '(task.assigneeId = :assigneeId OR task.assigneeIds LIKE :assigneeLike)',
+        { assigneeId: filters.assigneeId, assigneeLike: `%${filters.assigneeId}%` },
+      );
     }
 
     // Non-privileged users only see tasks they own, are assigned, or that sit in
@@ -210,11 +215,12 @@ export class TasksService {
     if (!actor.privileged) {
       const projectIds = await this.projectIdsForEmployee(actor.employeeId, actor.companyId);
       query.andWhere(
-        '(task.assigneeId = :empId OR task.createdById = :userId' +
+        '(task.assigneeId = :empId OR task.assigneeIds LIKE :empLike OR task.createdById = :userId' +
           (projectIds.length ? ' OR task.projectId IN (:...projectIds)' : '') +
           ')',
         {
           empId: actor.employeeId || '00000000-0000-0000-0000-000000000000',
+          empLike: `%${actor.employeeId || '00000000-0000-0000-0000-000000000000'}%`,
           userId: actor.userId,
           ...(projectIds.length ? { projectIds } : {}),
         },
@@ -266,15 +272,18 @@ export class TasksService {
         })),
     ].sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
+    const decoratedSubtasks = await this.decorateMany(subtasks, actor);
+    const decoratedTask = await this.decorateOne(task, actor, {
+      subtaskCount: subtasks.length,
+      subtaskDone: subtasks.filter((s) => s.status === 'done').length,
+      commentCount: comments.length,
+      timeLogged: Math.round(logs.reduce((sum, l: any) => sum + Number(l.hours || 0), 0) * 100) / 100,
+      parentTitle: parent?.title || null,
+    });
+
     return {
-      ...this.decorate(task, actor, {
-        subtaskCount: subtasks.length,
-        subtaskDone: subtasks.filter((s) => s.status === 'done').length,
-        commentCount: comments.length,
-        timeLogged: Math.round(logs.reduce((sum, l: any) => sum + Number(l.hours || 0), 0) * 100) / 100,
-        parentTitle: parent?.title || null,
-      }),
-      subtasks: this.decorateMany(subtasks, actor),
+      ...decoratedTask,
+      subtasks: decoratedSubtasks,
       comments,
       activity,
       timeLogs: logs,
@@ -303,10 +312,12 @@ export class TasksService {
     const title = String(data?.title || '').trim();
     if (!title) throw new BadRequestException('Task title is required.');
     const status = normalizeTaskStatus(data.status) || 'todo';
+    const assigneeIds = this.parseAssigneeIds(data.assigneeIds, data.assigneeId);
+    const primaryAssigneeId = assigneeIds[0] || null;
     const refs = await this.checkRefs(
       {
         projectId: data.projectId || null,
-        assigneeId: data.assigneeId || null,
+        assigneeIds,
         parentTaskId: data.parentTaskId || null,
       },
       actor,
@@ -336,7 +347,8 @@ export class TasksService {
       tags: this.parseTags(data.tags),
       // A subtask without its own project inherits the parent's.
       projectId: data.projectId || refs.parent?.projectId || null,
-      assigneeId: data.assigneeId || null,
+      assigneeId: primaryAssigneeId,
+      assigneeIds: assigneeIds.length ? assigneeIds : null,
       parentTaskId: data.parentTaskId || null,
       companyId: actor.companyId,
       order: (minOrder?.min ?? 0) - 1,
@@ -351,23 +363,19 @@ export class TasksService {
     if (saved.parentTaskId) {
       await this.log(saved.parentTaskId, 'subtask_added', actor, `added subtask "${saved.title}"`);
     }
-    if (saved.assigneeId) {
-      await this.log(
-        saved.id,
-        'assigned',
-        actor,
-        `assigned to ${await this.employeeName(saved.assigneeId)}`,
-      );
-      this.notifyAssignee(saved, actor).catch(() => undefined);
+    if (assigneeIds.length) {
+      const names = await Promise.all(assigneeIds.map((id) => this.employeeName(id)));
+      await this.log(saved.id, 'assigned', actor, `assigned to ${names.join(', ')}`);
+      this.notifyAssignees(saved, assigneeIds, actor).catch(() => undefined);
     }
-    await this.syncAlarmFor([saved.assigneeId]);
+    await this.syncAlarmFor(assigneeIds);
 
     return this.getTaskDetail(saved.id, actor);
   }
 
   async updateTask(id: string, data: any, actor: TaskActor): Promise<any> {
     const task = await this.loadVisible(id, actor);
-    const previousAssigneeId = task.assigneeId;
+    const previousAssigneeIds = this.taskAssigneeIds(task);
     const previousStatus = task.status;
     const previousDeadline = task.deadline ? new Date(task.deadline).getTime() : null;
     data = data || {};
@@ -411,15 +419,26 @@ export class TasksService {
     if (data.estimatedHours !== undefined)
       incoming.estimatedHours = data.estimatedHours != null ? Number(data.estimatedHours) : null;
     if (data.tags !== undefined) incoming.tags = this.parseTags(data.tags);
-    if (data.assigneeId !== undefined) incoming.assigneeId = data.assigneeId || null;
+    if (data.assigneeIds !== undefined) {
+      const nextIds = this.parseAssigneeIds(data.assigneeIds);
+      incoming.assigneeIds = nextIds.length ? nextIds : null;
+      incoming.assigneeId = nextIds[0] || null;
+    } else if (data.assigneeId !== undefined) {
+      const nextIds = this.parseAssigneeIds(undefined, data.assigneeId);
+      incoming.assigneeId = nextIds[0] || null;
+      incoming.assigneeIds = nextIds.length ? nextIds : null;
+    }
     if (data.projectId !== undefined) incoming.projectId = data.projectId || null;
     if (data.order !== undefined && Number.isFinite(Number(data.order))) incoming.order = Math.round(Number(data.order));
-    // Only what actually changes: saving an old task must not fail because its
-    // assignee has since left.
+    // Only what actually changes: saving an old task must not fail because an
+    // existing assignee has since left.
+    const nextAssigneeIds: string[] =
+      incoming.assigneeIds !== undefined ? incoming.assigneeIds || [] : previousAssigneeIds;
+    const addedAssigneeIds = nextAssigneeIds.filter((eid) => !previousAssigneeIds.includes(eid));
     await this.checkRefs(
       {
         projectId: incoming.projectId !== task.projectId ? incoming.projectId : null,
-        assigneeId: incoming.assigneeId !== task.assigneeId ? incoming.assigneeId : null,
+        assigneeIds: addedAssigneeIds,
       },
       actor,
     );
@@ -450,15 +469,35 @@ export class TasksService {
           `moved status from ${this.label('status', change.from)} to ${this.label('status', change.to)}`,
           { field: 'status', fromValue: change.from, toValue: change.to },
         );
-      } else if (change.field === 'assigneeId') {
-        const toName = change.to ? await this.employeeName(change.to) : 'unassigned';
-        const fromName = change.from ? await this.employeeName(change.from) : 'unassigned';
-        await this.log(id, 'assigned', actor, `reassigned from ${fromName} to ${toName}`, {
+      } else if (change.field === 'assigneeIds') {
+        const toIds: string[] = Array.isArray(change.to) ? change.to : [];
+        const fromIds: string[] = Array.isArray(change.from) ? change.from : [];
+        const toName = toIds.length
+          ? (await Promise.all(toIds.map((eid) => this.employeeName(eid)))).join(', ')
+          : 'unassigned';
+        const fromName = fromIds.length
+          ? (await Promise.all(fromIds.map((eid) => this.employeeName(eid)))).join(', ')
+          : 'unassigned';
+        await this.log(id, 'assigned', actor, `updated assignees from ${fromName} to ${toName}`, {
           field: 'assignee',
           fromValue: fromName,
           toValue: toName,
         });
-        if (change.to) this.notifyAssignee(saved, actor).catch(() => undefined);
+        if (addedAssigneeIds.length) {
+          this.notifyAssignees(saved, addedAssigneeIds, actor).catch(() => undefined);
+        }
+      } else if (change.field === 'assigneeId') {
+        // Skip duplicate log when assigneeIds was also changed in the same save.
+        if (!changes.some((c) => c.field === 'assigneeIds')) {
+          const toName = change.to ? await this.employeeName(change.to) : 'unassigned';
+          const fromName = change.from ? await this.employeeName(change.from) : 'unassigned';
+          await this.log(id, 'assigned', actor, `reassigned from ${fromName} to ${toName}`, {
+            field: 'assignee',
+            fromValue: fromName,
+            toValue: toName,
+          });
+          if (change.to) this.notifyAssignees(saved, [change.to], actor).catch(() => undefined);
+        }
       } else {
         await this.log(
           id,
@@ -472,8 +511,11 @@ export class TasksService {
 
     const deadlineChanged =
       previousDeadline !== (saved.deadline ? new Date(saved.deadline).getTime() : null);
-    if (previousAssigneeId !== saved.assigneeId || previousStatus !== saved.status || deadlineChanged) {
-      await this.syncAlarmFor([previousAssigneeId, saved.assigneeId]);
+    const savedAssigneeIds = this.taskAssigneeIds(saved);
+    const assigneesChanged =
+      previousAssigneeIds.join(',') !== savedAssigneeIds.join(',');
+    if (assigneesChanged || previousStatus !== saved.status || deadlineChanged) {
+      await this.syncAlarmFor([...previousAssigneeIds, ...savedAssigneeIds]);
     }
 
     return this.getTaskDetail(id, actor);
@@ -519,7 +561,7 @@ export class TasksService {
     if (task.parentTaskId) {
       await this.log(task.parentTaskId, 'updated', actor, `removed subtask "${task.title}"`);
     }
-    await this.syncAlarmFor(doomed.map((row) => row.assigneeId));
+    await this.syncAlarmFor(doomed.flatMap((row) => this.taskAssigneeIds(row)));
 
     return { success: true };
   }
@@ -540,11 +582,15 @@ export class TasksService {
 
     await this.log(id, 'commented', actor, `commented: "${this.truncate(content, 80)}"`);
 
-    // Ping the assignee when someone else comments on their task.
-    if (task.assigneeId) {
-      this.notifyAssignee(task, actor, `${actor.name} commented on "${task.title}"`).catch(
-        () => undefined,
-      );
+    // Ping all assignees when someone else comments on their task.
+    const commentAssignees = this.taskAssigneeIds(task);
+    if (commentAssignees.length) {
+      this.notifyAssignees(
+        task,
+        commentAssignees,
+        actor,
+        `${actor.name} commented on "${task.title}"`,
+      ).catch(() => undefined);
     }
 
     return comment;
@@ -617,7 +663,12 @@ export class TasksService {
    * task can never be filed into, or handed to, someone in another company.
    */
   private async checkRefs(
-    refs: { projectId?: string | null; assigneeId?: string | null; parentTaskId?: string | null },
+    refs: {
+      projectId?: string | null;
+      assigneeId?: string | null;
+      assigneeIds?: string[];
+      parentTaskId?: string | null;
+    },
     actor: TaskActor,
   ): Promise<{ parent: Task | null }> {
     if (refs.projectId) {
@@ -628,9 +679,13 @@ export class TasksService {
         throw new BadRequestException('That project was not found.');
       }
     }
-    if (refs.assigneeId) {
-      const emp = isUuid(refs.assigneeId)
-        ? await this.employeeRepository.findOne({ where: { id: refs.assigneeId } })
+    const idsToCheck = [
+      ...(refs.assigneeId ? [refs.assigneeId] : []),
+      ...(refs.assigneeIds || []),
+    ];
+    for (const aid of [...new Set(idsToCheck)]) {
+      const emp = isUuid(aid)
+        ? await this.employeeRepository.findOne({ where: { id: aid } })
         : null;
       if (!emp || emp.companyId !== actor.companyId) {
         throw new BadRequestException('That assignee was not found.');
@@ -657,7 +712,7 @@ export class TasksService {
     let current: Task | null = task;
     for (let depth = 0; current && depth < 10; depth++) {
       if (current.companyId !== actor.companyId) break;
-      if (actor.employeeId && current.assigneeId === actor.employeeId) return;
+      if (actor.employeeId && this.taskAssigneeIds(current).includes(actor.employeeId)) return;
       if (current.createdById && current.createdById === actor.userId) return;
       if (current.projectId && projectIds.includes(current.projectId)) return;
       current = current.parentTaskId
@@ -669,11 +724,38 @@ export class TasksService {
 
   // ---- decoration / rollups ----------------------------------------------
 
-  private decorateMany(tasks: Task[], actor?: TaskActor): any[] {
-    return tasks.map((t) => this.decorate(t, actor));
+  private async loadAssigneeMap(tasks: Task[]): Promise<Map<string, Employee>> {
+    const ids = [...new Set(tasks.flatMap((t) => this.taskAssigneeIds(t)))].filter((id) => isUuid(id));
+    const map = new Map<string, Employee>();
+    if (!ids.length) return map;
+    const rows = await this.employeeRepository.find({
+      where: { id: In(ids) },
+      relations: ['user'],
+    });
+    for (const row of rows) map.set(row.id, row);
+    return map;
   }
 
-  private decorate(task: Task, actor?: TaskActor, extra: Record<string, any> = {}): any {
+  private async decorateMany(tasks: Task[], actor?: TaskActor): Promise<any[]> {
+    const map = await this.loadAssigneeMap(tasks);
+    return tasks.map((t) => this.decorate(t, actor, {}, map));
+  }
+
+  private async decorateOne(
+    task: Task,
+    actor?: TaskActor,
+    extra: Record<string, any> = {},
+  ): Promise<any> {
+    const map = await this.loadAssigneeMap([task]);
+    return this.decorate(task, actor, extra, map);
+  }
+
+  private decorate(
+    task: Task,
+    actor?: TaskActor,
+    extra: Record<string, any> = {},
+    assigneeMap?: Map<string, Employee>,
+  ): any {
     const status = normalizeTaskStatus(task.status) || 'todo';
     const deadline = task.deadline ? new Date(task.deadline) : null;
     const isDone = status === 'done';
@@ -687,21 +769,35 @@ export class TasksService {
     }
     const isOverdue = !isDone && daysRemaining !== null && daysRemaining < 0;
 
+    const assigneeIds = this.taskAssigneeIds(task);
+    const assignees = assigneeIds
+      .map((id) => assigneeMap?.get(id) || (task.assignee?.id === id ? task.assignee : null))
+      .filter((e): e is Employee => !!e)
+      .map((e) => ({
+        ...this.publicAssignee(e),
+        name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() : null,
+      }));
+    const firstAssignee = assignees[0] || this.publicAssignee(task.assignee);
+
     const editable = actor ? this.canEdit(task, actor) : false;
     return {
       ...task,
-      assignee: this.publicAssignee(task.assignee),
+      assignee: firstAssignee,
+      assigneeIds,
+      assignees,
       project: this.publicProject(task.project),
       status,
-      isMine: !!actor?.employeeId && task.assigneeId === actor.employeeId,
+      isMine: !!actor?.employeeId && assigneeIds.includes(actor.employeeId),
       canEdit: editable,
       canDelete: editable,
       estimatedHours: task.estimatedHours != null ? Number(task.estimatedHours) : null,
       progress: task.progress ?? 0,
-      assigneeName: task.assignee?.user
-        ? `${task.assignee.user.firstName || ''} ${task.assignee.user.lastName || ''}`.trim()
-        : null,
-      assigneeAvatar: task.assignee?.avatar || null,
+      assigneeName:
+        firstAssignee?.name ||
+        (task.assignee?.user
+          ? `${task.assignee.user.firstName || ''} ${task.assignee.user.lastName || ''}`.trim()
+          : null),
+      assigneeAvatar: firstAssignee?.avatar || task.assignee?.avatar || null,
       projectName: task.project?.projectName || null,
       daysRemaining,
       isOverdue,
@@ -812,21 +908,50 @@ export class TasksService {
     await this.taskAlarms.onTaskChanged(employees.map((emp) => emp.userId));
   }
 
-  private async notifyAssignee(task: Task, actor: TaskActor, message?: string): Promise<void> {
-    const emp = await this.employeeRepository.findOne({
-      where: { id: task.assigneeId },
+  private async notifyAssignees(
+    task: Task,
+    employeeIds: string[],
+    actor: TaskActor,
+    message?: string,
+  ): Promise<void> {
+    const ids = [...new Set(employeeIds.filter(Boolean))];
+    if (!ids.length) return;
+    const emps = await this.employeeRepository.find({
+      where: { id: In(ids) },
       relations: ['user'],
     });
-    if (!emp?.userId || emp.userId === actor.userId) return;
+    const recipientIds = emps
+      .map((e) => e.userId)
+      .filter((uid): uid is string => !!uid && uid !== actor.userId);
+    if (!recipientIds.length) return;
     await this.notificationsService.send({
       title: message ? 'Task update' : 'New task assigned',
       message: message || `You were assigned "${task.title}".`,
       type: 'both',
       recipientFilter: 'custom',
-      recipientIds: [emp.userId],
+      recipientIds: [...new Set(recipientIds)],
       companyId: task.companyId,
       metadata: { type: 'TASK_ASSIGNED', taskId: task.id },
     });
+  }
+
+  private taskAssigneeIds(task: Task): string[] {
+    const fromArr = Array.isArray(task.assigneeIds)
+      ? task.assigneeIds.filter((id) => typeof id === 'string' && id.trim())
+      : [];
+    if (fromArr.length) return [...new Set(fromArr)];
+    return task.assigneeId ? [task.assigneeId] : [];
+  }
+
+  private parseAssigneeIds(assigneeIds?: any, assigneeId?: any): string[] {
+    if (Array.isArray(assigneeIds)) {
+      return [...new Set(assigneeIds.map((id) => String(id || '').trim()).filter(Boolean))];
+    }
+    if (assigneeId) {
+      const clean = String(assigneeId).trim();
+      return clean ? [clean] : [];
+    }
+    return [];
   }
 
   private priority(value: any): string | null {

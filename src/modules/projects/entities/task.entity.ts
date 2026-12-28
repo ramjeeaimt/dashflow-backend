@@ -85,6 +85,11 @@ export class Task {
   @Column({ nullable: true })
   assigneeId: string;
 
+  // Multi-assignee support. Stored alongside `assigneeId` (which mirrors the
+  // first assignee for backwards compatibility with older clients).
+  @Column({ type: 'simple-array', nullable: true })
+  assigneeIds: string[];
+
   // Last time the repeating alarm was sent, and who it was sent to.
   // Cleared when the task is finished, reassigned, or no longer due.
   @Column({ type: 'timestamp', nullable: true })
