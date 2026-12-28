@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
@@ -122,7 +123,7 @@ export interface TaskActor {
 }
 
 @Injectable()
-export class TasksService {
+export class TasksService implements OnModuleInit {
   constructor(
     @InjectRepository(Task)
     private readonly taskRepository: Repository<Task>,
@@ -142,6 +143,16 @@ export class TasksService {
     private readonly taskAlarms: TaskAlarmService,
     private readonly abilityFactory: AbilityFactory,
   ) {}
+
+  async onModuleInit() {
+    try {
+      await this.taskRepository.query(
+        'ALTER TABLE "task" ADD COLUMN IF NOT EXISTS "assigneeIds" text;',
+      );
+    } catch (err) {
+      console.error('[TasksService] Failed to ensure assigneeIds column:', err?.message);
+    }
+  }
 
   // ---- actor resolution ---------------------------------------------------
 
