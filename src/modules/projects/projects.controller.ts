@@ -58,6 +58,13 @@ export class ProjectsController {
   async findAllProjects(
     @Query('companyId') companyId: string,
     @Query('includeInactive') includeInactive: string,
+    @Query('view') view: string,
+    @Query('search') search: string,
+    @Query('phase') phase: string,
+    @Query('deadlineStatus') deadlineStatus: string,
+    @Query('budget') budget: string,
+    @Query('projectType') projectType: string,
+    @Query('sort') sort: string,
     @Request() req: any,
   ) {
     const user = req.user;
@@ -67,7 +74,8 @@ export class ProjectsController {
     const fullAccess = isSuperAdmin || isCompanyAdmin(user) || this.tasksService.canManageProjects(user);
     const projects = await this.projectsService.findAllProjects(
       finalCompanyId,
-      fullAccess && (includeInactive === 'true' || includeInactive === '1'),
+      fullAccess && (includeInactive === 'true' || includeInactive === '1' || view === 'completed' || view === 'all'),
+      { view, search, phase, deadlineStatus, budget, projectType, sort },
     );
     if (fullAccess) return projects;
     const actor = await this.tasksService.resolveActor(user);

@@ -161,20 +161,98 @@ export class ProjectsService {
     return project;
   }
 
-  async findAllProjects(companyId: string, includeInactive = false): Promise<any[]> {
-    const projects = await this.projectsWithClient()
-      .where('project.companyId = :companyId', { companyId })
-      .getMany();
+  async findAllProjects(
+    companyId: string,
+    includeInactive = false,
+    filters: {
+      view?: string;
+      search?: string;
+      phase?: string;
+      deadlineStatus?: string;
+      budget?: string;
+      projectType?: string;
+      sort?: string;
+    } = {},
+  ): Promise<any[]> {
+    const qb = this.projectsWithClient().where('project.companyId = :companyId', { companyId });
 
+    if (filters.search && filters.search.trim()) {
+      const term = `%${filters.search.trim().toLowerCase()}%`;
+      qb.andWhere(
+        "(LOWER(COALESCE(project.projectName, '')) LIKE :term OR LOWER(COALESCE(project.clientName, '')) LIKE :term OR LOWER(COALESCE(client.name, '')) LIKE :term OR LOWER(COALESCE(project.clientEmail, '')) LIKE :term)",
+        { term },
+      );
+    }
+    if (filters.phase && filters.phase.trim()) {
+      qb.andWhere('LOWER(COALESCE(project.phase, \'\')) = :phase', {
+        phase: filters.phase.trim().toLowerCase(),
+      });
+    }
+    if (filters.projectType === 'company') {
+      qb.andWhere('project.isCompanyProject = true');
+    } else if (filters.projectType === 'client') {
+      qb.andWhere('(project.isCompanyProject = false OR project.isCompanyProject IS NULL)');
+    }
+
+    const projects = await qb.getMany();
     const visible = includeInactive ? projects : projects.filter(isActiveProject);
 
     const directory = await this.buildEmployeeDirectory(
       companyId, visible.flatMap((p) => this.normalizeAssigned(p.assignedPeople)),
     );
 
-    return visible
-      .map((project) => this.decorateProject(project, directory))
-      .sort(compareByAttention);
+    let decorated = visible.map((project) => this.decorateProject(project, directory));
+
+    // Apply view tab filter
+    if (filters.view === 'active') {
+      decorated = decorated.filter((p) => p.health !== 'completed');
+    } else if (filters.view === 'attention') {
+      decorated = decorated.filter((p) => p.health === 'overdue' || p.health === 'at-risk');
+    } else if (filters.view === 'completed') {
+      decorated = decorated.filter((p) => p.health === 'completed');
+    }
+
+    // Apply deadlineStatus filter
+    if (filters.deadlineStatus) {
+      const ds = filters.deadlineStatus.trim().toLowerCase();
+      if (ds === 'overdue') {
+        decorated = decorated.filter((p) => p.isOverdue);
+      } else if (ds === 'week' || ds === 'due soon' || ds === 'due-soon') {
+        decorated = decorated.filter(
+          (p) => p.daysRemaining !== null && p.daysRemaining >= 0 && p.daysRemaining <= 7,
+        );
+      } else if (ds === 'month') {
+        decorated = decorated.filter(
+          (p) => p.daysRemaining !== null && p.daysRemaining >= 0 && p.daysRemaining <= 30,
+        );
+      } else if (ds === 'none' || ds === 'no deadline') {
+        decorated = decorated.filter((p) => p.daysRemaining === null);
+      }
+    }
+
+    // Apply budget filter
+    if (filters.budget) {
+      const b = filters.budget.trim().toLowerCase();
+      if (b === 'low') decorated = decorated.filter((p) => p.totalPayment < 50000);
+      else if (b === 'medium') decorated = decorated.filter((p) => p.totalPayment >= 50000 && p.totalPayment <= 200000);
+      else if (b === 'high') decorated = decorated.filter((p) => p.totalPayment > 200000);
+    }
+
+    // Apply sorting
+    const sortKey = String(filters.sort || 'Priority').trim().toLowerCase();
+    if (sortKey.includes('name')) {
+      decorated.sort((a, b) => String(a.projectName || '').localeCompare(String(b.projectName || '')));
+    } else if (sortKey.includes('deadline')) {
+      decorated.sort((a, b) => (a.daysRemaining ?? 99999) - (b.daysRemaining ?? 99999));
+    } else if (sortKey.includes('value') || sortKey.includes('budget') || sortKey.includes('payment')) {
+      decorated.sort((a, b) => (b.totalPayment || 0) - (a.totalPayment || 0));
+    } else if (sortKey.includes('outstanding')) {
+      decorated.sort((a, b) => (b.outstandingPayment || 0) - (a.outstandingPayment || 0));
+    } else {
+      decorated.sort(compareByAttention);
+    }
+
+    return decorated;
   }
 
   private projectsWithClient() {
