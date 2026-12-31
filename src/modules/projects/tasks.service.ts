@@ -658,6 +658,9 @@ export class TasksService implements OnModuleInit {
     const deadlineChanged =
       previousDeadline !== (saved.deadline ? new Date(saved.deadline).getTime() : null);
     const savedAssigneeIds = this.taskAssigneeIds(saved);
+    this.notifyChanges(saved, changes, savedAssigneeIds, addedAssigneeIds, deadlineChanged, actor).catch(
+      () => undefined,
+    );
     const assigneesChanged =
       previousAssigneeIds.join(',') !== savedAssigneeIds.join(',');
     if (assigneesChanged || previousStatus !== saved.status || deadlineChanged) {
@@ -705,6 +708,15 @@ export class TasksService implements OnModuleInit {
       acceptance === 'pending' ? 'reset response to pending' : `${acceptance} this task`,
       { field: 'acceptance', fromValue: prev.acceptance, toValue: acceptance },
     );
+    if (acceptance !== 'pending') {
+      this.notifyUsers(
+        task,
+        [task.createdById],
+        actor,
+        `Task ${acceptance}`,
+        `${actor.name} ${acceptance} "${task.title}".`,
+      ).catch(() => undefined);
+    }
 
     return this.getTaskDetail(id, actor);
   }
@@ -775,6 +787,18 @@ export class TasksService implements OnModuleInit {
         `${actor.name} commented on "${task.title}"`,
       ).catch(() => undefined);
     }
+    // And the person who created it, unless they are an assignee (already told) or the author.
+    this.assigneeUserIds(commentAssignees, task.companyId)
+      .then((assigneeUsers) =>
+        this.notifyUsers(
+          task,
+          [task.createdById].filter((id) => !assigneeUsers.includes(id)),
+          actor,
+          'New comment on your task',
+          `${actor.name} commented on "${task.title}": ${this.truncate(content, 120)}`,
+        ),
+      )
+      .catch(() => undefined);
 
     return comment;
   }
@@ -1063,6 +1087,18 @@ export class TasksService implements OnModuleInit {
           toValue: extra.toValue ?? null,
         }),
       );
+      if (actor.companyId) {
+        this.notificationsService
+          .send({
+            title: 'Task Activity',
+            message: `${actor.name} ${message}`,
+            type: 'push',
+            recipientFilter: 'admin',
+            companyId: actor.companyId,
+            metadata: { type: 'TASK_ACTIVITY', activityType: type, taskId },
+          })
+          .catch(() => undefined);
+      }
     } catch (err) {
       // Logging must never break the operation it records.
       console.error('[TasksService] Failed to write activity:', err?.message);
@@ -1135,6 +1171,74 @@ export class TasksService implements OnModuleInit {
       companyId: task.companyId,
       metadata: { type: 'TASK_ASSIGNED', taskId: task.id },
     });
+  }
+
+  /** Login (user) ids of the given assignee employee ids. */
+  private async assigneeUserIds(employeeIds: string[], companyId: string): Promise<string[]> {
+    const ids = [...new Set(employeeIds.filter(Boolean))];
+    if (!ids.length) return [];
+    const emps = await this.employeeRepository.find({ where: { id: In(ids), companyId }, select: ['id', 'userId'] });
+    return emps.map((e) => e.userId).filter((uid): uid is string => !!uid);
+  }
+
+  /** In-app + push to specific users about a task. Never to the person who acted. */
+  private async notifyUsers(
+    task: Task,
+    userIds: Array<string | null | undefined>,
+    actor: TaskActor,
+    title: string,
+    message: string,
+  ): Promise<void> {
+    const ids = [...new Set(userIds.filter((id): id is string => !!id && id !== actor.userId))];
+    if (!ids.length || !task.companyId) return;
+    await this.notificationsService.send({
+      title,
+      message,
+      type: 'push',
+      recipientFilter: 'custom',
+      recipientIds: ids,
+      companyId: task.companyId,
+      metadata: { type: 'TASK_UPDATE', taskId: task.id, actorUserId: actor.userId },
+    });
+  }
+
+  /**
+   * After an edit: a new status goes to the creator and the other assignees;
+   * a new due date goes to assignees who were already on the task.
+   */
+  private async notifyChanges(
+    task: Task,
+    changes: Array<{ field: string; from: any; to: any }>,
+    assigneeIds: string[],
+    addedAssigneeIds: string[],
+    deadlineChanged: boolean,
+    actor: TaskActor,
+  ): Promise<void> {
+    const status = changes.find((c) => c.field === 'status');
+    if (status) {
+      const people = [task.createdById, ...(await this.assigneeUserIds(assigneeIds, task.companyId))];
+      const done = status.to === 'done';
+      await this.notifyUsers(
+        task,
+        people,
+        actor,
+        done ? 'Task completed' : 'Task status changed',
+        done
+          ? `${actor.name} completed "${task.title}".`
+          : `${actor.name} moved "${task.title}" to ${this.label('status', status.to)}.`,
+      );
+    }
+    if (deadlineChanged) {
+      const existing = assigneeIds.filter((id) => !addedAssigneeIds.includes(id));
+      const due = task.deadline ? new Date(task.deadline).toDateString() : 'no due date';
+      await this.notifyUsers(
+        task,
+        await this.assigneeUserIds(existing, task.companyId),
+        actor,
+        'Due date changed',
+        `${actor.name} changed the due date of "${task.title}" to ${due}.`,
+      );
+    }
   }
 
   private taskAssigneeIds(task: Task): string[] {

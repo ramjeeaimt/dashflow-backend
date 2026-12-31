@@ -294,7 +294,19 @@ export class PeopleService {
         status: 'pending',
       }),
     );
+    // Salary figures stay out of the message: it reaches every admin's phone.
+    await this.ctx.notifyHr(emp.companyId, 'Promotion request waiting',
+      `${this.ctx.actorName(user)} sent a promotion / salary revision request for ${employeeName(emp)}.`,
+      { type: 'PROMOTION_REQUEST', id: row.id });
     return row;
+  }
+
+  /** Tell whoever raised a promotion request how it was decided. */
+  private async tellRequester(row: { companyId: string; requestedByUserId?: string | null; employeeName?: string | null; id: string }, status: string, user: any) {
+    if (!row.requestedByUserId || row.requestedByUserId === user?.id) return;
+    await this.ctx.notifyUsers(row.companyId, [row.requestedByUserId], `Promotion request ${status}`,
+      `${this.ctx.actorName(user)} ${status} the request for ${row.employeeName || 'the employee'}.`,
+      { type: 'PROMOTION_REQUEST', id: row.id }, 'push');
   }
 
   async approvePromotionRequest(user: any, requestId: string, reviewNote?: string) {
@@ -321,6 +333,7 @@ export class PeopleService {
     reqRow.reviewedAt = new Date();
     reqRow.reviewNote = reviewNote || null;
     await this.promotions.save(reqRow);
+    await this.tellRequester(reqRow, 'approved', user);
     return { request: reqRow, employee: emp };
   }
 
@@ -339,7 +352,9 @@ export class PeopleService {
     reqRow.reviewedByName = this.ctx.actorName(user);
     reqRow.reviewedAt = new Date();
     reqRow.reviewNote = reviewNote || null;
-    return this.promotions.save(reqRow);
+    const saved = await this.promotions.save(reqRow);
+    await this.tellRequester(saved, 'rejected', user);
+    return saved;
   }
 
   // ── Onboarding ──────────────────────────────────────────────────────────

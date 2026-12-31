@@ -68,6 +68,10 @@ export class ChatChannelMember {
   @Column({ type: 'boolean', default: false })
   isStarred: boolean;
 
+  /** No toast, sound or push for this channel, except when @mentioned. */
+  @Column({ type: 'boolean', default: false })
+  isMuted: boolean;
+
   @CreateDateColumn()
   joinedAt: Date;
 }

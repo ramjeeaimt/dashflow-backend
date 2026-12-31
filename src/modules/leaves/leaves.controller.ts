@@ -108,6 +108,6 @@ export class LeavesController {
     if (!this.isLeaveAdmin(req.user) && String(leave.status).toUpperCase() !== 'PENDING') {
       throw new BadRequestException('Only a pending leave can be withdrawn');
     }
-    return this.leavesService.delete(id);
+    return this.leavesService.delete(id, req.user?.id);
   }
 }

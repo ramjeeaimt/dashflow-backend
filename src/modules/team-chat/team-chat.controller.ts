@@ -63,7 +63,7 @@ export class TeamChatController {
   }
 
   @Patch('channels/:id/preferences')
-  preferences(@Param('id', ParseUUIDPipe) id: string, @Body() body: { isStarred?: boolean }, @Request() req: any) {
+  preferences(@Param('id', ParseUUIDPipe) id: string, @Body() body: { isStarred?: boolean; isMuted?: boolean }, @Request() req: any) {
     return this.service.updatePreferences(companyOf(req), id, req.user.id, body);
   }
 

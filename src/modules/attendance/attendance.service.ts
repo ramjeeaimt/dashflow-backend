@@ -366,7 +366,7 @@ export class AttendanceService {
             recipientFilter: 'custom',
             recipientIds: [resolvedEmployee.userId],
             companyId: resolvedEmployee.companyId,
-            metadata: { type: 'attendance', severity: 'warning' },
+            metadata: { type: 'attendance', selfAction: true, severity: 'warning' },
           }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr));
         } else if (checkInTotalMinutes < targetHour * 60 + targetMinute) {
           status = 'early_checkin';
@@ -377,7 +377,7 @@ export class AttendanceService {
             recipientFilter: 'custom',
             recipientIds: [resolvedEmployee.userId],
             companyId: resolvedEmployee.companyId,
-            metadata: { type: 'attendance', severity: 'info' },
+            metadata: { type: 'attendance', selfAction: true, severity: 'info' },
           }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr));
         }
       }
@@ -423,7 +423,7 @@ export class AttendanceService {
             recipientFilter: 'custom',
             recipientIds: [employee.userId],
             companyId: company?.id || '',
-            metadata: { type: 'attendance', severity: 'success' },
+            metadata: { type: 'attendance', selfAction: true, severity: 'success' },
           }).catch(err => console.error('[AttendanceService] FCM Check-In Employee failed:', err));
         }
 
@@ -625,7 +625,7 @@ export class AttendanceService {
         recipientFilter: 'custom',
         recipientIds: [employee.userId],
         companyId: co?.id || '',
-        metadata: { type: 'attendance', severity: 'info' },
+        metadata: { type: 'attendance', selfAction: true, severity: 'info' },
       }).catch(err => console.error('[AttendanceService] FCM Check-Out Employee failed:', err));
 
       // Notify Admins of Check-out

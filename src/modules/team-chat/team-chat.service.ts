@@ -17,6 +17,7 @@ import { Employee } from '../employees/employee.entity';
 import { User } from '../users/user.entity';
 import { hasLeft, isUuid } from '../projects/tasks.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
 
 const PAGE_SIZE = 200;
 const MAX_TEXT = 8000;
@@ -35,6 +36,7 @@ export class TeamChatService implements OnModuleInit {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly gateway: NotificationsGateway,
+    private readonly notifications: NotificationsService,
   ) {}
 
   onModuleInit() {
@@ -227,6 +229,7 @@ export class TeamChatService implements OnModuleInit {
           peerDesignation: peer?.designation || null,
           unreadCount,
           isStarred: membership?.isStarred || false,
+          isMuted: membership?.isMuted || false,
         });
       } else {
         channels.push({
@@ -236,6 +239,7 @@ export class TeamChatService implements OnModuleInit {
           topic: ch.topic,
           isArchived: ch.isArchived,
           isStarred: membership?.isStarred || false,
+          isMuted: membership?.isMuted || false,
           type: ch.type,
           isMember: memberChannelIds.has(ch.id),
           canManage: membership?.role === 'owner',
@@ -291,9 +295,7 @@ export class TeamChatService implements OnModuleInit {
       ),
     );
 
-    for (const uid of uniqueMembers) {
-      this.gateway.sendToUser(uid, 'team_chat:channel', { action: 'created', channelId: ch.id });
-    }
+    this.announceInvite(ch, user, Array.from(uniqueMembers), 'created');
     return ch;
   }
 
@@ -358,6 +360,7 @@ export class TeamChatService implements OnModuleInit {
       ...ch,
       canManage: ch.type !== 'dm' && member?.role === 'owner',
       isStarred: member?.isStarred || false,
+      isMuted: member?.isMuted || false,
       messageCount,
       creatorName: ch.createdByUserId ? byId.get(ch.createdByUserId)?.name || 'Former teammate' : 'Teammate',
       members: members.map((entry) => ({
@@ -397,13 +400,48 @@ export class TeamChatService implements OnModuleInit {
     for (const member of members) this.gateway.sendToUser(member.userId, 'team_chat:channel', payload);
   }
 
-  async updatePreferences(companyId: string, channelId: string, userId: string, body: { isStarred?: boolean }) {
+  async updatePreferences(
+    companyId: string,
+    channelId: string,
+    userId: string,
+    body: { isStarred?: boolean; isMuted?: boolean },
+  ) {
     const { member } = await this.assertAccess(companyId, channelId, userId);
-    if (typeof body.isStarred !== 'boolean') throw new BadRequestException('isStarred must be a boolean.');
-    if (member) await this.memberRepo.update(member.id, { isStarred: body.isStarred });
-    else await this.memberRepo.save(this.memberRepo.create({ channelId, userId, role: 'member', isStarred: body.isStarred }));
+    const patch: { isStarred?: boolean; isMuted?: boolean } = {};
+    if (body?.isStarred !== undefined) {
+      if (typeof body.isStarred !== 'boolean') throw new BadRequestException('isStarred must be a boolean.');
+      patch.isStarred = body.isStarred;
+    }
+    if (body?.isMuted !== undefined) {
+      if (typeof body.isMuted !== 'boolean') throw new BadRequestException('isMuted must be a boolean.');
+      patch.isMuted = body.isMuted;
+    }
+    if (!Object.keys(patch).length) throw new BadRequestException('isStarred or isMuted must be a boolean.');
+    if (member) await this.memberRepo.update(member.id, patch);
+    else await this.memberRepo.save(this.memberRepo.create({ channelId, userId, role: 'member', ...patch }));
     this.gateway.sendToUser(userId, 'team_chat:channel', { action: 'preferences', channelId });
-    return { isStarred: body.isStarred };
+    return patch;
+  }
+
+  /** "X added you to #channel": live event for the website toast, and a phone push. */
+  private announceInvite(ch: ChatChannel, by: any, userIds: string[], action: 'created' | 'added') {
+    const byName = this.displayName(by);
+    const invited = userIds.filter((uid) => uid && uid !== by?.id);
+    for (const uid of userIds) {
+      this.gateway.sendToUser(uid, 'team_chat:channel', {
+        action,
+        channelId: ch.id,
+        channelName: ch.name,
+        channelType: ch.type,
+        byUserId: by?.id || null,
+        byName,
+      });
+    }
+    if (!invited.length) return;
+    const title = ch.type === 'dm' ? `${byName} started a conversation with you` : `${byName} added you to #${ch.name}`;
+    this.notifications
+      .sendChatPush(invited, title, 'Open Team Chat to read it.', { kind: 'team_chat', channelId: ch.id, messageId: '' })
+      .catch(() => undefined);
   }
 
   async removeMember(companyId: string, channelId: string, userId: string, targetUserId: string) {
@@ -444,9 +482,8 @@ export class TeamChatService implements OnModuleInit {
           }),
         ),
       );
-      for (const uid of toAdd) {
-        this.gateway.sendToUser(uid, 'team_chat:channel', { action: 'added', channelId: ch.id });
-      }
+      const by = await this.userRepo.findOne({ where: { id: userId } });
+      this.announceInvite(ch, by || { id: userId }, toAdd, 'added');
     }
     await this.notifyChannelMembers(channelId, 'members');
     return { ok: true, added: toAdd.length };
@@ -521,6 +558,40 @@ export class TeamChatService implements OnModuleInit {
     }));
   }
 
+  /** Members whose full name follows an "@" in the text (the composer inserts "@First Last "). */
+  private async mentionedUserIds(content: string, userIds: string[]): Promise<Set<string>> {
+    const out = new Set<string>();
+    if (!content.includes('@') || !userIds.length) return out;
+    const text = content.toLowerCase();
+    const users = await this.userRepo.find({ where: { id: In(userIds) } });
+    for (const u of users) {
+      const name = this.displayName(u).toLowerCase();
+      if (name && text.includes(`@${name}`)) out.add(u.id);
+    }
+    if (/(^|\s)@(channel|here|everyone)\b/.test(text)) userIds.forEach((id) => out.add(id));
+    return out;
+  }
+
+  /** Phone push for a new chat message. A mention gets its own title. Never blocks sending. */
+  private pushChat(
+    userIds: string[],
+    mentioned: Set<string>,
+    senderName: string,
+    where: string,
+    preview: string,
+    channelId: string,
+    messageId: string,
+  ) {
+    if (!userIds.length) return;
+    const data = { kind: 'team_chat', channelId, messageId };
+    const tagged = userIds.filter((id) => mentioned.has(id));
+    const rest = userIds.filter((id) => !mentioned.has(id));
+    const send = (ids: string[], title: string) =>
+      this.notifications.sendChatPush(ids, title, preview, data).catch(() => undefined);
+    if (tagged.length) send(tagged, `${senderName} mentioned you · ${where}`);
+    if (rest.length) send(rest, where === 'Direct message' ? senderName : `${senderName} · ${where}`);
+  }
+
   async sendMessage(
     companyId: string,
     channelId: string,
@@ -573,18 +644,31 @@ export class TeamChatService implements OnModuleInit {
 
     this.gateway.sendToChannel(channelId, 'team_chat:message', payload);
 
-    // Notify channel members (for unread badges / DMs)
+    // Notify the other channel members: live event for the badge, toast and
+    // sound on the website, and a phone push. Never the sender.
     const members = await this.memberRepo.find({ where: { channelId } });
-    for (const m of members) {
-      if (m.userId !== user.id) {
-        this.gateway.sendToUser(m.userId, 'team_chat:unread', {
-          channelId,
-          channelName: ch.name,
-          senderName: saved.senderName,
-          preview: content.slice(0, 80) || 'Sent an attachment',
-        });
-      }
+    const others = [...new Set(members.map((m) => m.userId).filter((id) => id && id !== user.id))];
+    const preview = content.slice(0, 120) || 'Sent an attachment';
+    const mentioned = await this.mentionedUserIds(content, others);
+    const muted = new Set(members.filter((m) => m.isMuted).map((m) => m.userId));
+    const where = ch.type === 'dm' ? 'Direct message' : `#${ch.name}`;
+    for (const userId of others) {
+      this.gateway.sendToUser(userId, 'team_chat:unread', {
+        channelId,
+        channelName: ch.name,
+        channelType: ch.type,
+        messageId: saved.id,
+        parentId,
+        senderUserId: user.id,
+        senderName: saved.senderName,
+        preview: preview.slice(0, 80),
+        mentioned: mentioned.has(userId),
+        muted: muted.has(userId),
+      });
     }
+    // Muted members only hear about it when they are @mentioned.
+    const audible = others.filter((id) => !muted.has(id) || mentioned.has(id));
+    this.pushChat(audible, mentioned, saved.senderName, where, preview, channelId, saved.id);
 
     return payload;
   }

@@ -1,9 +1,10 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Job } from './entities/job.entity';
 import { Application } from './entities/application.entity';
 import { JobMessage } from './entities/message.entity';
+import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
 export class JobsService {
@@ -11,7 +12,10 @@ export class JobsService {
     @InjectRepository(Job) private jobsRepo: Repository<Job>,
     @InjectRepository(Application) private appsRepo: Repository<Application>,
     @InjectRepository(JobMessage) private msgsRepo: Repository<JobMessage>,
+    private readonly notifications: NotificationsService,
   ) {}
+
+  private readonly logger = new Logger(JobsService.name);
 
   // Jobs
   createJob(data: Partial<Job>) {
@@ -50,7 +54,21 @@ export class JobsService {
     const job = await this.jobsRepo.findOne({ where: { id: jobId } });
     if (!job) throw new NotFoundException('Job not found');
     const app = this.appsRepo.create({ ...data, job, jobId });
-    return this.appsRepo.save(app);
+    const saved = await this.appsRepo.save(app);
+    // Jobs from the public careers site have no company, so nobody to tell.
+    if (job.companyId) {
+      this.notifications
+        .send({
+          title: 'New job application',
+          message: `A new application came in for ${job.title || 'a job opening'}.`,
+          type: 'push',
+          recipientFilter: 'admin',
+          companyId: job.companyId,
+          metadata: { type: 'JOB_APPLICATION', jobId, applicationId: saved.id },
+        })
+        .catch((err) => this.logger.warn(`Application notification failed: ${err?.message}`));
+    }
+    return saved;
   }
 
   async listApplications(filter?: any) {

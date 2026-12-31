@@ -5,6 +5,7 @@ import { ChatChannel, ChatChannelMember, ChatMessage } from './team-chat.entitie
 import { Employee } from '../employees/employee.entity';
 import { User } from '../users/user.entity';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
 
 jest.mock('../projects/tasks.service', () => ({
   hasLeft: () => false,
@@ -27,6 +28,7 @@ describe('Team Chat channel details and access', () => {
   const employees = { find: jest.fn() };
   const users = { createQueryBuilder: jest.fn() };
   const gateway = { sendToUser: jest.fn(), sendToChannel: jest.fn(), recheck: jest.fn() };
+  const notifications = { sendChatPush: jest.fn() };
 
   beforeEach(() => {
     jest.resetAllMocks();
@@ -46,6 +48,7 @@ describe('Team Chat channel details and access', () => {
       channels as unknown as Repository<ChatChannel>, members as unknown as Repository<ChatChannelMember>,
       messages as unknown as Repository<ChatMessage>, employees as unknown as Repository<Employee>,
       users as unknown as Repository<User>, gateway as unknown as NotificationsGateway,
+      notifications as unknown as NotificationsService,
     );
   });
 

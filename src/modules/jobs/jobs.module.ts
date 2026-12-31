@@ -7,9 +7,10 @@ import { PublicJobsController } from './public-jobs.controller';
 import { Job } from './entities/job.entity';
 import { Application } from './entities/application.entity';
 import { JobMessage } from './entities/message.entity';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([Job, Application, JobMessage])],
+  imports: [TypeOrmModule.forFeature([Job, Application, JobMessage]), NotificationsModule],
   providers: [JobsService],
   controllers: [JobsController, ApplicationsController, PublicJobsController],
   exports: [JobsService],

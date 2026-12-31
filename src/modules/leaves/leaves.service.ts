@@ -331,11 +331,40 @@ export class LeavesService {
     return this.leavesRepository.save(leave);
   }
 
-  async delete(id: string): Promise<void> {
+  async delete(id: string, actorUserId?: string): Promise<void> {
     const leave = await this.findOne(id);
     if (!leave) {
       throw new NotFoundException('Leave record not found');
     }
     await this.leavesRepository.remove(leave);
+    await this.tellAboutWithdrawal(leave, actorUserId).catch(() => undefined);
+  }
+
+  /**
+   * The employee withdrew their own request: tell their manager (or HR when
+   * there is none). Someone else removed it: tell the employee.
+   */
+  private async tellAboutWithdrawal(leave: Leave, actorUserId?: string) {
+    const employee = leave.employee;
+    if (!employee) return;
+    const dates = `${leave.startDate} → ${leave.endDate}`;
+    const meta = { type: 'LEAVE_WITHDRAWN', leaveId: leave.id };
+    if (actorUserId && actorUserId === employee.userId) {
+      if (String(leave.status).toUpperCase() !== 'PENDING') return;
+      const name = employee.user
+        ? `${employee.user.firstName || ''} ${employee.user.lastName || ''}`.trim() || 'A team member'
+        : 'A team member';
+      const msg = `${name} withdrew their ${leave.type} leave request (${dates}).`;
+      const sent = await this.hrContext.notifyManagerOf(employee, 'Leave request withdrawn', msg, meta);
+      if (!sent) await this.hrContext.notifyHr(employee.companyId, 'Leave request withdrawn', msg, meta);
+      return;
+    }
+    await this.hrContext.notifyEmployee(
+      employee,
+      'Leave request removed',
+      `Your ${leave.type} leave (${dates}) was removed by HR.`,
+      meta,
+      'push',
+    );
   }
 }

@@ -302,6 +302,8 @@ export class NotificationsService implements OnModuleInit {
         if (!userIds.length) return;
         const rows = await this.fcmTokenRepo.find({ where: { userId: In(userIds), user: { isActive: true } } });
         const payload: Record<string, string> = { ...data, title, body };
+        // One stacked notification per conversation (project chat or team chat channel).
+        const thread = `chat-${data.projectId || data.channelId || ''}`;
         const android = rows.filter((row) => row.platform === 'android').map((row) => row.token);
         const others = rows.filter((row) => row.platform !== 'android').map((row) => row.token);
         if (android.length) {
@@ -312,7 +314,7 @@ export class NotificationsService implements OnModuleInit {
                 android: {
                     priority: 'high',
                     ttl: 24 * 60 * 60 * 1000,
-                    notification: { channelId: 'dashflow_alerts', tag: `chat-${data.projectId || ''}` },
+                    notification: { channelId: 'dashflow_alerts', tag: thread },
                 },
             });
         }
@@ -323,7 +325,7 @@ export class NotificationsService implements OnModuleInit {
                 notification: { title, body },
                 apns: {
                     headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
-                    payload: { aps: { sound: 'default', threadId: `chat-${data.projectId || ''}` } },
+                    payload: { aps: { sound: 'default', threadId: thread } },
                 },
             });
         }
