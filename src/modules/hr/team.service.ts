@@ -14,7 +14,7 @@ import {
   Shift,
   ShiftRosterEntry,
 } from './hr.entities';
-import { HrContext, dateOnly, employeeName, todayIst } from './hr.common';
+import { HrContext, countWorkingDays, dateOnly, employeeName, todayIst } from './hr.common';
 import {
   AssignShiftDto,
   DecisionDto,
@@ -293,9 +293,53 @@ export class TeamService {
   async requestOvertime(user: any, dto: OvertimeDto) {
     const emp = await this.ctx.meOrFail(user);
     const date = dto.date.slice(0, 10);
-    if (date > todayIst()) throw new BadRequestException('Overtime can only be claimed after it is worked');
+    const today = todayIst();
+    if (date > today) throw new BadRequestException('Overtime can only be claimed after it is worked');
+    // How far back a claim may go is a company setting (30 days by default)
+    const settings = await this.ctx.settings(emp.companyId);
+    const windowDays = Math.max(1, Number(settings.overtimeMaxDaysBack) || Number(settings.regularizationWindowDays) || 30);
+    const oldest = new Date(Date.parse(`${today}T00:00:00Z`) - windowDays * 86400000).toISOString().slice(0, 10);
+    if (date < oldest) {
+      throw new BadRequestException(`Overtime can be claimed for the last ${windowDays} days only`);
+    }
     if (await this.overtime.findOne({ where: { employeeId: emp.id, date, status: In(['pending', 'approved']) } })) {
       throw new ConflictException('You already claimed overtime for that day');
+    }
+
+    // The claim must match the attendance for that day
+    const att = await this.attendance.findOne({ where: { employeeId: emp.id, date: date as any } });
+    if (!att?.checkInTime) {
+      throw new BadRequestException('There is no check-in on that day, so overtime cannot be claimed. Ask for an attendance correction first.');
+    }
+    // With the cap off, any hours up to 16 may be claimed (the DTO limit); a check-in is still needed.
+    if (settings.overtimeCapToWorkedHours !== false) {
+      if (!att.checkOutTime) {
+        throw new BadRequestException('Check out for that day first, so the hours worked are known.');
+      }
+      const { workHours } = computeWorkHours(att.checkInTime, att.checkOutTime, att.personalAwayMinutes || 0);
+      // Shift length used when the person has no shift (8 h by default)
+      const defaultShift = Number(settings.defaultShiftHours) > 0 ? Number(settings.defaultShiftHours) : 8;
+      const overDefault = Math.max(0, workHours - defaultShift);
+      const company = emp.company || (await this.ctx.company(emp.companyId));
+      let allowed: number;
+      if (countWorkingDays(date, date, company as any) === 0) {
+        // Holiday or weekly off: every hour worked is extra
+        allowed = workHours;
+      } else {
+        // Beyond the person's own shift, or beyond the default shift length when no shift is set
+        const shiftStart = emp.startTime || emp.checkInTime || company?.openingTime;
+        const shiftEnd = emp.endTime || company?.closingTime;
+        const shiftHours = shiftStart && shiftEnd ? computeWorkHours(shiftStart, shiftEnd).workHours : 0;
+        allowed = shiftHours > 0 ? Math.max(overDefault, workHours - shiftHours) : overDefault;
+      }
+      allowed = Math.max(0, Math.round(allowed * 100) / 100);
+      if (dto.hours > allowed + 0.25) {
+        throw new BadRequestException(
+          allowed > 0
+            ? `Your attendance on ${date} shows ${allowed} h beyond your shift (${workHours} h worked), so you can claim at most that.`
+            : `Your attendance on ${date} shows no time beyond your shift (${workHours} h worked). Ask for an attendance correction if it is wrong.`,
+        );
+      }
     }
     const row = await this.overtime.save(this.overtime.create({
       employeeId: emp.id, companyId: emp.companyId, date, hours: dto.hours, description: dto.description, status: 'pending',
@@ -321,6 +365,20 @@ export class TeamService {
     }
     const rows = await this.overtime.find({ where, relations: ['employee', 'employee.user'], order: { date: 'DESC' }, take: 500 });
     return rows.map((r) => ({ ...r, employeeName: employeeName(r.employee), employee: undefined }));
+  }
+
+  /** The owner withdraws a claim that is still pending. Needs a route: DELETE /hr/overtime/:id. */
+  async withdrawOvertime(user: any, id: string) {
+    const row = await this.overtime.findOne({ where: { id }, relations: ['employee', 'employee.user'] });
+    if (!row) throw new NotFoundException('Overtime request not found');
+    const me = await this.ctx.meOrFail(user);
+    if (row.employeeId !== me.id) throw new BadRequestException('You can only withdraw your own overtime claim');
+    if (row.status !== 'pending') throw new BadRequestException('Only a pending claim can be withdrawn');
+    await this.overtime.remove(row);
+    const msg = `${employeeName(me)} withdrew their ${row.hours} h overtime claim for ${row.date}.`;
+    const sent = await this.ctx.notifyManagerOf(me, 'Overtime claim withdrawn', msg, { type: 'OVERTIME_WITHDRAWN', id });
+    if (!sent) await this.ctx.notifyHr(me.companyId, 'Overtime claim withdrawn', msg, { type: 'OVERTIME_WITHDRAWN', id });
+    return { withdrawn: true };
   }
 
   async decideOvertime(user: any, id: string, dto: DecisionDto) {
@@ -397,6 +455,19 @@ export class TeamService {
       { id: In(dto.employeeIds), companyId: shift.companyId },
       { shiftId: shift.id, startTime: shift.startTime, endTime: shift.endTime } as any,
     );
+    // Tell the people moved to this shift (not the HR person who did it).
+    const moved = await this.ctx.employees.find({
+      where: { id: In(dto.employeeIds), companyId: shift.companyId, isDeleted: false },
+      select: ['id', 'userId'],
+    });
+    await this.ctx.notifyUsers(
+      shift.companyId,
+      moved.map((e) => e.userId).filter((id) => id && id !== user?.id),
+      'Your shift changed',
+      `You are now on the ${shift.name || 'new'} shift (${shift.startTime || '?'} to ${shift.endTime || '?'}).`,
+      { type: 'SHIFT_CHANGED', shiftId: shift.id },
+      'push',
+    );
     return { updated: res.affected ?? dto.employeeIds.length };
   }
 
@@ -428,24 +499,59 @@ export class TeamService {
     const empIds = [...new Set(dto.cells.map((c) => c.employeeId))];
     const valid = new Set((await this.ctx.employees.find({ where: { id: In(empIds), companyId }, select: ['id'] })).map((e) => e.id));
     const shiftIds = new Set((await this.shifts.find({ where: { companyId }, select: ['id'] })).map((s) => s.id));
-    let saved = 0;
+    // Batched: one delete per person and one upsert for all set cells (was one query per cell)
+    const clears = new Map<string, string[]>();
+    const sets = new Map<string, { companyId: string; employeeId: string; date: string; shiftId: string | null }>();
     for (const c of dto.cells) {
       if (!valid.has(c.employeeId)) continue;
       const date = c.date.slice(0, 10);
+      const key = `${c.employeeId}|${date}`;
       if (c.shiftId === null || c.shiftId === undefined || c.shiftId === '') {
-        await this.roster.delete({ employeeId: c.employeeId, date });
-        saved++;
+        sets.delete(key);
+        clears.set(c.employeeId, [...(clears.get(c.employeeId) || []), date]);
         continue;
       }
       const shiftId = c.shiftId === 'off' ? null : c.shiftId;
       if (shiftId && !shiftIds.has(shiftId)) throw new BadRequestException('Unknown shift');
-      await this.roster.upsert({ companyId, employeeId: c.employeeId, date, shiftId }, ['employeeId', 'date']);
-      saved++;
+      sets.set(key, { companyId, employeeId: c.employeeId, date, shiftId });
+    }
+    let saved = 0;
+    for (const [employeeId, dates] of clears) {
+      // A cell cleared and then set again in the same save keeps the later value
+      const toClear = dates.filter((d) => !sets.has(`${employeeId}|${d}`));
+      if (toClear.length) await this.roster.delete({ employeeId, date: In(toClear) });
+      saved += toClear.length;
+    }
+    const rows = [...sets.values()];
+    for (let i = 0; i < rows.length; i += 500) {
+      await this.roster.upsert(rows.slice(i, i + 500), ['employeeId', 'date']);
+    }
+    saved += rows.length;
+    // Tell each person whose roster changed (one message, not one per cell).
+    const changedDates = new Map<string, string[]>();
+    for (const [employeeId, dates] of clears) changedDates.set(employeeId, [...dates]);
+    for (const r of rows) changedDates.set(r.employeeId, [...(changedDates.get(r.employeeId) || []), r.date]);
+    if (changedDates.size) {
+      const people = await this.ctx.employees.find({ where: { id: In([...changedDates.keys()]), companyId }, select: ['id', 'userId'] });
+      const all = [...changedDates.values()].flat().sort();
+      const range = all.length ? (all[0] === all[all.length - 1] ? all[0] : `${all[0]} to ${all[all.length - 1]}`) : '';
+      await this.ctx.notifyUsers(
+        companyId,
+        people.map((e) => e.userId).filter((id) => id && id !== user?.id),
+        'Your shift roster changed',
+        `HR updated your shift roster${range ? ` (${range})` : ''}. Open My shifts to see it.`,
+        { type: 'ROSTER_CHANGED' },
+        'push',
+      );
     }
     return { saved };
   }
 
   async myRoster(user: any, from: string, to: string) {
+    if (!from || !to || !/^\d{4}-\d{2}-\d{2}/.test(from) || !/^\d{4}-\d{2}-\d{2}/.test(to) || from > to) {
+      throw new BadRequestException('Give a valid from/to range');
+    }
+    if ((Date.parse(to) - Date.parse(from)) / 86400000 > 62) throw new BadRequestException('Show at most two months at a time');
     const emp = await this.ctx.meOrFail(user);
     const [entries, shifts] = await Promise.all([
       this.roster.find({ where: { employeeId: emp.id, date: Between(from, to) } }),

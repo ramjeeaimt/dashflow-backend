@@ -8,6 +8,7 @@ import { Reflector } from '@nestjs/core';
 import { AbilityFactory, AppAbility } from './ability.factory';
 import { CHECK_ABILITY, RequiredRule } from './abilities.decorator';
 import { ForbiddenError } from '@casl/ability';
+import { isPlatformAdmin } from '../../common/platform';
 
 @Injectable()
 export class AbilitiesGuard implements CanActivate {
@@ -26,11 +27,8 @@ export class AbilitiesGuard implements CanActivate {
       return false;
     }
 
-
-    if (user.email && ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email.toLowerCase())) {
-      console.log(`[AbilitiesGuard] Nuclear bypass triggered for ${user.email}`);
-      return true;
-    }
+    // Platform admins pass every check (one shared list, see common/platform).
+    if (isPlatformAdmin(user)) return true;
 
     const ability = this.abilityFactory.createForUser(user);
 

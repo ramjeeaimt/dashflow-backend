@@ -15,27 +15,11 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 import type { Response } from 'express';
+import { companyIdOf, isPlatformAdmin } from '../../common/platform';
+import { isPayrollPrivileged } from './payroll-access';
 
-const MANAGEMENT_ROLES = ['admin', 'super admin', 'manager', 'hr manager'];
-const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
-
-function isPayrollPrivileged(user: any): boolean {
-  if (!user) return false;
-  if (SUPER_ADMIN_EMAILS.includes((user.email || '').toLowerCase())) return true;
-
-  const roles = user.roles || [];
-  if (roles.some((r: any) => MANAGEMENT_ROLES.includes((r?.name || '').toLowerCase()))) {
-    return true;
-  }
-
-  const rolePerms = roles.flatMap((r: any) => r?.permissions || []);
-  const perms = [...(user.permissions || []), ...rolePerms];
-  return perms.some(
-    (p: any) =>
-      (p.resource === 'payroll' || p.resource === 'all') &&
-      ['manage', 'create', 'update', 'delete'].includes((p.action || '').toLowerCase()),
-  );
-}
+/** Company the caller may act in; `null` means a platform admin (any company). */
+const actingCompany = (user: any): string | null => (isPlatformAdmin(user) ? null : companyIdOf(user) || '');
 
 @Controller('payroll')
 @UseGuards(JwtAuthGuard, AbilitiesGuard)
@@ -54,6 +38,8 @@ export class PayrollAliasController {
       if (!owned) {
         throw new ForbiddenException('You can only view your own payslip.');
       }
+    } else {
+      await this.financeService.assertPayrollInCompany(payrollId, actingCompany(user));
     }
 
     const pdfBuffer = await this.financeService.generatePayrollSlip(payrollId);
@@ -74,12 +60,13 @@ export class PayrollAliasController {
     if (!payroll) {
       throw new NotFoundException('Payroll not found');
     }
-    const privileged = isPayrollPrivileged(user) || SUPER_ADMIN_EMAILS.includes((user.email || '').toLowerCase());
-    if (!privileged) {
+    if (!isPayrollPrivileged(user)) {
       const owned = await this.financeService.isPayrollOwnedBy(id, user.id);
       if (!owned) {
         throw new ForbiddenException('You are not authorized to view this payroll.');
       }
+    } else {
+      await this.financeService.assertPayrollInCompany(id, actingCompany(user));
     }
     return payroll;
   }
@@ -88,9 +75,18 @@ export class PayrollAliasController {
   @CheckAbilities({ action: Action.Read, subject: 'payroll' })
   async findByEmployee(
     @Param('employeeId') employeeId: string,
+    @Request() req: any,
     @Query('month') month?: number,
     @Query('year') year?: number,
   ) {
+    const user = req.user;
+    if (!isPayrollPrivileged(user)) {
+      // Plain employees: only their own sent or paid payslips.
+      return this.financeService.findAllPayroll(user.id, month, year, undefined, { finalizedOnly: true });
+    }
+    if (!isPlatformAdmin(user)) {
+      await this.financeService.assertEmployeeInCompany(employeeId, companyIdOf(user) || '');
+    }
     return this.financeService.findAllPayroll(employeeId, month, year);
   }
 }

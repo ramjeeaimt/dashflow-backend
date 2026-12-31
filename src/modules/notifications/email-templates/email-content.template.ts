@@ -432,13 +432,37 @@ export function getDefaultContent(message: string): string {
     return `<p style="color: #334155; font-size: 18px; line-height: 1.8;">${message}</p>`;
 }
 
+/** Text typed by people must not become HTML in an email. */
+export const escapeHtml = (value: any): string =>
+    String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+/** Same shape, every string escaped (numbers, booleans and dates kept). */
+function escapeDeep(value: any, depth = 0): any {
+    if (typeof value === 'string') return escapeHtml(value);
+    if (depth > 4 || value === null || typeof value !== 'object') return value;
+    if (value instanceof Date || Buffer.isBuffer(value)) return value;
+    if (Array.isArray(value)) return value.map((item) => escapeDeep(item, depth + 1));
+    const out: any = {};
+    for (const key of Object.keys(value)) out[key] = escapeDeep(value[key], depth + 1);
+    return out;
+}
+
 export function getSpecializedContent(
     type: string,
-    title: string,
-    message: string,
-    metadata: any,
+    rawTitle: string,
+    rawMessage: string,
+    rawMetadata: any,
     appUrl: string,
 ): string {
+    // Everything below is put into HTML as-is, so escape it once here.
+    const title = escapeHtml(rawTitle);
+    const message = escapeHtml(rawMessage);
+    const metadata = escapeDeep(rawMetadata || {});
     try {
         switch (type) {
             case 'WELCOME':

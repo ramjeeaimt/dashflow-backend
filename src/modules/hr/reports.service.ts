@@ -31,27 +31,31 @@ export class ReportsService {
     const end = to || today;
     const start = from || `${Number(end.slice(0, 4)) - 1}${end.slice(4, 10)}`;
 
-    const all = await this.ctx.employees.find({
-      where: { companyId, isDeleted: false },
+    // Removed (soft-deleted) people still count in past headcount and joiners.
+    const everyone = await this.ctx.employees.find({
+      where: { companyId },
       relations: ['user', 'department', 'designation', 'company'],
     });
+    const all = everyone.filter((e) => !e.isDeleted);
     const active = all.filter((e) => ACTIVE.includes(e.status));
     const exits = await this.exits.find({ where: { companyId, status: 'completed' } as any });
     const leftInPeriod = exits.filter((x) => x.lastWorkingDay && x.lastWorkingDay >= start && x.lastWorkingDay <= end);
-    const joinedInPeriod = all.filter((e) => {
+    const joinedInPeriod = everyone.filter((e) => {
       const h = dateOnly(e.hireDate);
       return h && h >= start && h <= end;
     });
 
     // Average headcount = mean of the counts at the start and the end of the period
-    const exitedBefore = (date: string) => new Set(exits.filter((x) => x.lastWorkingDay && x.lastWorkingDay < date).map((x) => x.employeeId));
-    const headcountOn = (date: string) => {
-      const gone = exitedBefore(date);
-      return all.filter((e) => {
+    // Leaving date: the exit's last working day, or (removed without an exit) the day the record was removed.
+    const exitDay = new Map<string, string>();
+    for (const e of everyone) if (e.isDeleted) exitDay.set(e.id, dateOnly(e.updatedAt) || today);
+    for (const x of exits) if (x.lastWorkingDay) exitDay.set(x.employeeId, dateOnly(x.lastWorkingDay)!);
+    const headcountOn = (date: string) =>
+      everyone.filter((e) => {
         const h = dateOnly(e.hireDate);
-        return h && h <= date && !gone.has(e.id);
+        const gone = exitDay.get(e.id);
+        return h && h <= date && !(gone && gone < date);
       }).length;
-    };
     const startCount = headcountOn(start);
     const endCount = headcountOn(end);
     const avg = (startCount + endCount) / 2 || 1;
@@ -65,7 +69,7 @@ export class ReportsService {
       const last = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
       trend.push({
         month: ym,
-        joiners: all.filter((e) => dateOnly(e.hireDate)?.startsWith(ym)).length,
+        joiners: everyone.filter((e) => dateOnly(e.hireDate)?.startsWith(ym)).length,
         leavers: exits.filter((x) => x.lastWorkingDay?.startsWith(ym)).length,
         headcount: headcountOn(last > today ? today : last),
       });
@@ -123,8 +127,9 @@ export class ReportsService {
     const year = Number(today.slice(0, 4));
     let liabilityDays = 0;
     let liabilityAmount = 0;
+    const allBalances = await this.leavePolicy.balancesForMany(active, year);
     for (const e of active) {
-      const balances = await this.leavePolicy.balancesFor(e, year);
+      const balances = allBalances.get(e.id) || [];
       const days = balances.filter((b) => b.encashable).reduce((s, b) => s + Math.max(0, b.available), 0);
       const perDay = (Number(String(e.salary || '0').replace(/[^\d.]/g, '')) || 0) / 30;
       liabilityDays += days;

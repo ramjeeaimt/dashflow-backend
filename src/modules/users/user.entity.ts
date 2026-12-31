@@ -45,6 +45,26 @@ export class User {
   @Column({ type: 'timestamptz', nullable: true })
   resetPasswordOtpExpires: Date;
 
+  /** Reset codes sent and wrong tries in the current hour (all codes together). */
+  @Column({ type: 'timestamptz', nullable: true })
+  resetOtpWindowStart: Date | null;
+
+  @Column({ type: 'int', default: 0 })
+  resetOtpSends: number;
+
+  @Column({ type: 'int', default: 0 })
+  resetOtpFails: number;
+
+  /** New email waiting for the code sent to the current (old) address. */
+  @Column({ type: 'varchar', nullable: true })
+  pendingEmail: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  emailChangeOtp: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  emailChangeOtpExpires: Date | null;
+
   @ManyToOne(() => Company, (company) => company.users)
   company: Company;
 
@@ -77,7 +97,12 @@ export class User {
   /** Never let a password hash or reset code reach an API response, whatever route returns a user. */
   toJSON() {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, resetPasswordOtp, resetPasswordOtpExpires, ...rest } = this as any;
+    const {
+      password, resetPasswordOtp, resetPasswordOtpExpires,
+      resetOtpWindowStart, resetOtpSends, resetOtpFails,
+      emailChangeOtp, emailChangeOtpExpires,
+      ...rest
+    } = this as any;
     return rest;
   }
 

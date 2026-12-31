@@ -6,7 +6,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, In, Repository } from 'typeorm';
+import { Brackets, EntityManager, In, Repository } from 'typeorm';
 import {
   ChatAttachment,
   ChatChannel,
@@ -18,9 +18,16 @@ import { User } from '../users/user.entity';
 import { hasLeft, isUuid } from '../projects/tasks.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
+import { ourChatFile } from '../project-chat/chat-files';
 
 const PAGE_SIZE = 200;
 const MAX_TEXT = 8000;
+/** Longest emoji key we store (a few code points, e.g. a flag or a skin-tone emoji). */
+const MAX_EMOJI = 16;
+/** In channels up to this size anyone may use @channel / @here / @everyone; above it only owners. */
+const BROADCAST_FREE_MAX_MEMBERS = 20;
+/** How long the company people list is reused for bootstrap. */
+const PEOPLE_CACHE_MS = 30_000;
 
 @Injectable()
 export class TeamChatService implements OnModuleInit {
@@ -65,15 +72,42 @@ export class TeamChatService implements OnModuleInit {
    * Everyone linked to the company: employees, plus admins without an employee
    * record. `active` is false for people who left or whose login is off.
    */
-  private async people(companyId: string) {
+  private readonly peopleCache = new Map<string, { at: number; list: Promise<any[]> }>();
+
+  /** The whole list, reused for 30 seconds (bootstrap is reloaded often). */
+  private people(companyId: string) {
+    const hit = this.peopleCache.get(companyId);
+    if (hit && Date.now() - hit.at < PEOPLE_CACHE_MS) return hit.list;
+    if (this.peopleCache.size > 500) this.peopleCache.clear();
+    const list = this.loadPeople(companyId);
+    this.peopleCache.set(companyId, { at: Date.now(), list });
+    list.catch(() => this.peopleCache.delete(companyId));
+    return list;
+  }
+
+  /**
+   * Everyone linked to the company, or only `ids` of them. Permission checks
+   * pass `ids` so they never load the whole company.
+   */
+  private async loadPeople(companyId: string, ids?: string[]) {
+    const only = ids ? [...new Set(ids.filter((id) => isUuid(id)))] : null;
+    if (only && !only.length) return [];
     const [users, employees] = await Promise.all([
       this.userRepo
         .createQueryBuilder('u')
         .leftJoin('u.company', 'main')
         .leftJoin('u.companies', 'extra')
-        .where('main.id = :companyId OR extra.id = :companyId', { companyId })
+        .where(
+          only
+            ? '(main.id = :companyId OR extra.id = :companyId) AND u.id IN (:...only)'
+            : 'main.id = :companyId OR extra.id = :companyId',
+          only ? { companyId, only } : { companyId },
+        )
         .getMany(),
-      this.employeeRepo.find({ where: { companyId }, relations: ['user', 'designation'] }),
+      this.employeeRepo.find({
+        where: only ? { companyId, userId: In(only) } : { companyId },
+        relations: ['user', 'designation'],
+      }),
     ]);
     const byId = new Map<string, any>(users.map((u) => [u.id, u]));
     const jobs = new Map<string, Employee[]>();
@@ -100,7 +134,7 @@ export class TeamChatService implements OnModuleInit {
   private async onlyColleagues(companyId: string, userIds: unknown): Promise<string[]> {
     const wanted = new Set((Array.isArray(userIds) ? userIds : []).map(String));
     if (!wanted.size) return [];
-    return (await this.people(companyId)).filter((p) => p.active && wanted.has(p.id)).map((p) => p.id);
+    return (await this.loadPeople(companyId, [...wanted])).filter((p) => p.active && wanted.has(p.id)).map((p) => p.id);
   }
 
   /** A login shared with another company must not open the chat of one they left. */
@@ -109,6 +143,11 @@ export class TeamChatService implements OnModuleInit {
     if (mine.length && mine.every(hasLeft)) {
       throw new ForbiddenException('You no longer work in this company.');
     }
+  }
+
+  /** Uploads are for people who still work in the company. */
+  async assertCanUpload(companyId: string, userId: string): Promise<void> {
+    await this.assertWorksHere(companyId, userId);
   }
 
   /** Used by the live socket before someone enters a channel. */
@@ -131,31 +170,48 @@ export class TeamChatService implements OnModuleInit {
     return parent.parentId || parent.id;
   }
 
-  /** Only web links are kept, so a "file" can never be a script. */
+  /**
+   * Only files stored on our Cloudinary account are kept, and the type comes
+   * from the stored link, so a "photo" can't be a tracking pixel or a
+   * "report.pdf" a link to another site.
+   */
   private cleanAttachments(raw: unknown): ChatAttachment[] {
     if (!Array.isArray(raw)) return [];
-    return raw
-      .filter((a) => typeof a?.url === 'string' && /^https:\/\//i.test(a.url))
-      .slice(0, 10)
-      .map((a) => ({
-        url: a.url,
+    const out: ChatAttachment[] = [];
+    for (const a of raw) {
+      if (out.length >= 10) break;
+      const file = ourChatFile(a?.url);
+      if (!file) continue;
+      out.push({
+        url: file.url,
         name: String(a.name || 'file').slice(0, 200),
-        mimeType: String(a.mimeType || 'application/octet-stream').slice(0, 120),
+        mimeType: file.mime,
         size: Number(a.size) || 0,
-      }));
+      });
+    }
+    return out;
   }
 
   private async ensureDefaultChannels(companyId: string, userId: string) {
     const count = await this.channelRepo.count({ where: { companyId, type: 'public' } });
     if (count > 0) return;
+    // Two first visits at once must not both create #general and #random.
+    await this.channelRepo.manager.transaction(async (em) => {
+      await em.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`team-chat-defaults:${companyId}`]);
+      if (await em.count(ChatChannel, { where: { companyId, type: 'public' } })) return;
+      await this.createDefaultChannels(em, companyId, userId);
+    });
+  }
+
+  private async createDefaultChannels(em: EntityManager, companyId: string, userId: string) {
 
     const defaults = [
       { name: 'general', description: 'Company-wide announcements and team chat' },
       { name: 'random', description: 'Casual conversations, ideas, and watercooler chat' },
     ];
     for (const def of defaults) {
-      const ch = await this.channelRepo.save(
-        this.channelRepo.create({
+      const ch = await em.save(
+        em.create(ChatChannel, {
           companyId,
           name: def.name,
           description: def.description,
@@ -163,8 +219,8 @@ export class TeamChatService implements OnModuleInit {
           createdByUserId: userId,
         }),
       );
-      await this.memberRepo.save(
-        this.memberRepo.create({
+      await em.save(
+        em.create(ChatChannelMember, {
           channelId: ch.id,
           userId,
           role: 'owner',
@@ -204,17 +260,27 @@ export class TeamChatService implements OnModuleInit {
     const channels: any[] = [];
     const dms: any[] = [];
 
+    // Unread top-level messages for every visible channel in one query.
+    // Thread replies are not counted here, and the apps don't count them live either.
+    const unreadRows: { channelId: string; cnt: string }[] = visibleChannels.length
+      ? await this.messageRepo.query(
+        `SELECT m."channelId" AS "channelId", COUNT(*) AS cnt
+           FROM chat_messages m
+           LEFT JOIN chat_channel_members mm ON mm."channelId" = m."channelId" AND mm."userId" = $2
+          WHERE m."channelId" = ANY($1::uuid[])
+            AND m."parentId" IS NULL
+            AND m."isDeleted" = false
+            AND m."senderUserId" <> $2
+            AND m."createdAt" > COALESCE(mm."lastReadAt", $3)
+          GROUP BY m."channelId"`,
+        [visibleChannels.map((c) => c.id), userId, joinedAt],
+      )
+      : [];
+    const unreadBy = new Map(unreadRows.map((r) => [r.channelId, Number(r.cnt) || 0]));
+
     for (const ch of visibleChannels) {
       const membership = membershipByChannel.get(ch.id);
-      const lastReadAt = membership?.lastReadAt || joinedAt;
-      const unreadCount = await this.messageRepo
-        .createQueryBuilder('m')
-        .where('m.channelId = :cid', { cid: ch.id })
-        .andWhere('m.parentId IS NULL')
-        .andWhere('m.isDeleted = false')
-        .andWhere('m.createdAt > :lastRead', { lastRead: lastReadAt })
-        .andWhere('m.senderUserId != :uid', { uid: userId })
-        .getCount();
+      const unreadCount = unreadBy.get(ch.id) || 0;
 
       if (ch.type === 'dm') {
         const peerMember = dmMembers.find((m) => m.channelId === ch.id && m.userId !== userId)
@@ -311,15 +377,25 @@ export class TeamChatService implements OnModuleInit {
       throw new NotFoundException('That person is not in your company.');
     }
 
-    const ch = await this.channelRepo.save(
-      this.channelRepo.create({
-        companyId,
-        name: 'Direct Message',
-        type: 'dm',
-        dmKey,
-        createdByUserId: user.id,
-      }),
-    );
+    let ch: ChatChannel;
+    try {
+      ch = await this.channelRepo.save(
+        this.channelRepo.create({
+          companyId,
+          name: 'Direct Message',
+          type: 'dm',
+          dmKey,
+          createdByUserId: user.id,
+        }),
+      );
+    } catch (err: any) {
+      // Both people opened the DM at the same moment: the unique index kept one.
+      existing = err?.code === '23505'
+        ? await this.channelRepo.findOne({ where: { companyId, type: 'dm', dmKey } })
+        : null;
+      if (existing) return existing;
+      throw err;
+    }
     const ids = Array.from(new Set([user.id, targetUserId]));
     await this.memberRepo.save(
       ids.map((uid) =>
@@ -349,13 +425,28 @@ export class TeamChatService implements OnModuleInit {
   }
 
   async getChannelDetail(companyId: string, channelId: string, userId: string) {
-    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
-    const [members, people, messageCount] = await Promise.all([
+    const { ch, member: me } = await this.assertAccess(companyId, channelId, userId);
+    let member = me;
+    const [members, messageCount] = await Promise.all([
       this.memberRepo.find({ where: { channelId }, order: { joinedAt: 'ASC' } }),
-      this.people(companyId),
       this.messageRepo.count({ where: { channelId, isDeleted: false } }),
     ]);
+    const people = await this.loadPeople(
+      companyId, [...new Set([...members.map((m) => m.userId), ch.createdByUserId].filter(Boolean) as string[])],
+    );
     const byId = new Map(people.map((person) => [person.id, person]));
+    // If every owner has left the company, the longest-standing active member takes over.
+    if (ch.type !== 'dm' && members.length) {
+      const owners = members.filter((m) => m.role === 'owner');
+      if (!owners.some((o) => byId.get(o.userId)?.active)) {
+        const heir = members.find((m) => m.role !== 'owner' && byId.get(m.userId)?.active);
+        if (heir) {
+          await this.memberRepo.update(heir.id, { role: 'owner' });
+          heir.role = 'owner';
+          if (member && member.id === heir.id) member = { ...member, role: 'owner' } as ChatChannelMember;
+        }
+      }
+    }
     return {
       ...ch,
       canManage: ch.type !== 'dm' && member?.role === 'owner',
@@ -393,11 +484,40 @@ export class TeamChatService implements OnModuleInit {
     return this.getChannelDetail(companyId, channelId, userId);
   }
 
+  /**
+   * Once per member, to their own room. Anyone who opens a channel becomes a
+   * member, so nobody looking at it misses the event, and nobody gets it twice.
+   */
   private async notifyChannelMembers(channelId: string, action: string) {
     const payload = { action, channelId };
-    this.gateway.sendToChannel(channelId, 'team_chat:channel', payload);
     const members = await this.memberRepo.find({ where: { channelId } });
-    for (const member of members) this.gateway.sendToUser(member.userId, 'team_chat:channel', payload);
+    for (const userId of new Set(members.map((m) => m.userId))) {
+      this.gateway.sendToUser(userId, 'team_chat:channel', payload);
+    }
+  }
+
+  /** Leave a channel. An owner who leaves hands the channel to the longest-standing other member. */
+  async leaveChannel(companyId: string, channelId: string, userId: string) {
+    const { ch, member } = await this.assertAccess(companyId, channelId, userId);
+    if (ch.type === 'dm') throw new BadRequestException('You cannot leave a direct message.');
+    if (!member) return { ok: true };
+    const others = (await this.memberRepo.find({ where: { channelId }, order: { joinedAt: 'ASC' } }))
+      .filter((m) => m.userId !== userId);
+    if (member.role === 'owner' && !others.some((m) => m.role === 'owner')) {
+      if (ch.type === 'private' && !others.length) {
+        throw new BadRequestException('You are the only member. Archive the channel instead.');
+      }
+      const active = others.length
+        ? new Set((await this.loadPeople(companyId, others.map((m) => m.userId))).filter((p) => p.active).map((p) => p.id))
+        : new Set<string>();
+      const heir = others.find((m) => active.has(m.userId)) || others[0];
+      if (heir) await this.memberRepo.update(heir.id, { role: 'owner' });
+    }
+    await this.memberRepo.delete(member.id);
+    await this.gateway.recheck(userId);
+    this.gateway.sendToUser(userId, 'team_chat:channel', { action: 'left', channelId });
+    await this.notifyChannelMembers(channelId, 'members');
+    return { ok: true };
   }
 
   async updatePreferences(
@@ -497,12 +617,16 @@ export class TeamChatService implements OnModuleInit {
   ) {
     const { member } = await this.assertAccess(companyId, channelId, userId);
 
+    // Only opening the channel itself (its newest page) marks it read, not
+    // a search, a thread, pinned or files.
+    const plainLoad = !opts?.parentId && !opts?.search?.trim() && !opts?.before &&
+      !opts?.pinnedOnly && !opts?.filesOnly && !opts?.messageId;
     // Ensure public channel visitor becomes member so unread tracking works
     if (!member) {
       await this.memberRepo.save(
         this.memberRepo.create({ channelId, userId, role: 'member', lastReadAt: new Date() }),
       );
-    } else {
+    } else if (plainLoad) {
       await this.memberRepo.update({ id: member.id }, { lastReadAt: new Date() });
     }
 
@@ -558,18 +682,35 @@ export class TeamChatService implements OnModuleInit {
     }));
   }
 
-  /** Members whose full name follows an "@" in the text (the composer inserts "@First Last "). */
-  private async mentionedUserIds(content: string, userIds: string[]): Promise<Set<string>> {
-    const out = new Set<string>();
-    if (!content.includes('@') || !userIds.length) return out;
+  /**
+   * Members whose full name follows an "@" in the text (the composer inserts
+   * "@First Last "). The name must end there (space, punctuation or end of
+   * text), and the longest name wins, so "@Ram Kumar Singh" does not also
+   * tag "Ram Kumar". `broadcast` is true for @channel / @here / @everyone.
+   */
+  private async mentionedUserIds(content: string, userIds: string[]): Promise<{ direct: Set<string>; broadcast: boolean }> {
+    const direct = new Set<string>();
     const text = content.toLowerCase();
+    const broadcast = /(^|\s)@(channel|here|everyone)\b/.test(text);
+    if (!content.includes('@') || !userIds.length) return { direct, broadcast };
     const users = await this.userRepo.find({ where: { id: In(userIds) } });
-    for (const u of users) {
-      const name = this.displayName(u).toLowerCase();
-      if (name && text.includes(`@${name}`)) out.add(u.id);
+    const named = users
+      .map((u) => ({ id: u.id, name: this.displayName(u).toLowerCase() }))
+      .filter((u) => u.name)
+      .sort((a, b) => b.name.length - a.name.length);
+    const taken: [number, number][] = [];
+    for (const u of named) {
+      const needle = `@${u.name}`;
+      for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+        const end = at + needle.length;
+        if (/[\p{L}\p{N}_]/u.test(text.charAt(end))) continue;
+        if (taken.some(([a, b]) => at < b && end > a)) continue;
+        taken.push([at, end]);
+        direct.add(u.id);
+        break;
+      }
     }
-    if (/(^|\s)@(channel|here|everyone)\b/.test(text)) userIds.forEach((id) => out.add(id));
-    return out;
+    return { direct, broadcast };
   }
 
   /** Phone push for a new chat message. A mention gets its own title. Never blocks sending. */
@@ -596,10 +737,18 @@ export class TeamChatService implements OnModuleInit {
     companyId: string,
     channelId: string,
     user: any,
-    body: { content?: string; parentId?: string | null; attachments?: ChatAttachment[] },
+    body: { content?: string; parentId?: string | null; attachments?: ChatAttachment[]; clientMessageId?: string },
   ) {
     const { ch, member } = await this.assertAccess(companyId, channelId, user.id);
     if (ch.isArchived) throw new BadRequestException('This channel is archived. Restore it to send messages.');
+    // A resend after a slow reply returns the message already saved, not a second copy.
+    const clientMessageId = typeof body?.clientMessageId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.clientMessageId)
+      ? body.clientMessageId
+      : null;
+    if (clientMessageId) {
+      const already = await this.messageRepo.findOne({ where: { channelId, senderUserId: user.id, clientMessageId } });
+      if (already) return this.messagePayload(already);
+    }
     if (ch.type === 'dm' && ch.dmKey) {
       const peer = ch.dmKey.split(':').find((id) => id !== user.id);
       if (peer && !(await this.onlyColleagues(companyId, [peer])).length) {
@@ -621,26 +770,31 @@ export class TeamChatService implements OnModuleInit {
 
     const parentId = body?.parentId ? await this.threadRoot(channelId, body.parentId) : null;
 
-    const saved = await this.messageRepo.save(
-      this.messageRepo.create({
-        channelId,
-        companyId,
-        senderUserId: user.id,
-        senderName: this.displayName(user),
-        senderAvatar: user?.avatar || user?.profileImage || null,
-        parentId,
-        content,
-        attachments: attachments.length ? attachments : null,
-        reactions: {},
-      }),
-    );
+    let saved: ChatMessage;
+    try {
+      saved = await this.messageRepo.save(
+        this.messageRepo.create({
+          channelId,
+          companyId,
+          senderUserId: user.id,
+          senderName: this.displayName(user),
+          senderAvatar: user?.avatar || user?.profileImage || null,
+          parentId,
+          content,
+          attachments: attachments.length ? attachments : null,
+          reactions: {},
+          clientMessageId,
+        }),
+      );
+    } catch (err: any) {
+      const already = err?.code === '23505' && clientMessageId
+        ? await this.messageRepo.findOne({ where: { channelId, senderUserId: user.id, clientMessageId } })
+        : null;
+      if (already) return this.messagePayload(already);
+      throw err;
+    }
 
-    const payload = {
-      ...saved,
-      replyCount: 0,
-      createdAt: saved.createdAt.toISOString(),
-      updatedAt: saved.updatedAt.toISOString(),
-    };
+    const payload = this.messagePayload(saved);
 
     this.gateway.sendToChannel(channelId, 'team_chat:message', payload);
 
@@ -649,7 +803,11 @@ export class TeamChatService implements OnModuleInit {
     const members = await this.memberRepo.find({ where: { channelId } });
     const others = [...new Set(members.map((m) => m.userId).filter((id) => id && id !== user.id))];
     const preview = content.slice(0, 120) || 'Sent an attachment';
-    const mentioned = await this.mentionedUserIds(content, others);
+    const tags = await this.mentionedUserIds(content, others);
+    // @channel / @here / @everyone: anyone in small channels, only owners in big ones.
+    const mayBroadcast = tags.broadcast &&
+      (ch.type === 'dm' || member?.role === 'owner' || members.length <= BROADCAST_FREE_MAX_MEMBERS);
+    const mentioned = new Set<string>([...tags.direct, ...(mayBroadcast ? others : [])]);
     const muted = new Set(members.filter((m) => m.isMuted).map((m) => m.userId));
     const where = ch.type === 'dm' ? 'Direct message' : `#${ch.name}`;
     for (const userId of others) {
@@ -662,12 +820,15 @@ export class TeamChatService implements OnModuleInit {
         senderUserId: user.id,
         senderName: saved.senderName,
         preview: preview.slice(0, 80),
-        mentioned: mentioned.has(userId),
+        mentioned: mentioned.has(userId) && (!muted.has(userId) || tags.direct.has(userId)),
         muted: muted.has(userId),
+        // Thread replies don't raise channel badges (bootstrap doesn't count them either).
+        threadReply: !!parentId,
       });
     }
-    // Muted members only hear about it when they are @mentioned.
-    const audible = others.filter((id) => !muted.has(id) || mentioned.has(id));
+    // Muted members only hear about it when they are @mentioned by name
+    // (@channel does not break through a mute).
+    const audible = others.filter((id) => !muted.has(id) || tags.direct.has(id));
     this.pushChat(audible, mentioned, saved.senderName, where, preview, channelId, saved.id);
 
     return payload;
@@ -681,7 +842,12 @@ export class TeamChatService implements OnModuleInit {
   ) {
     const msg = await this.messageRepo.findOne({ where: { id: messageId, companyId, isDeleted: false } });
     if (!msg) throw new NotFoundException('Message not found.');
-    await this.assertAccess(companyId, msg.channelId, user.id);
+    const { ch, member } = await this.assertAccess(companyId, msg.channelId, user.id);
+    if (ch.isArchived) throw new BadRequestException('This channel is archived. Restore it to change messages.');
+
+    if (body.isPinned !== undefined && msg.senderUserId !== user.id && member?.role !== 'owner' && ch.type !== 'dm') {
+      throw new ForbiddenException('Only the sender or the channel owner can pin or unpin this message.');
+    }
 
     if (body.content !== undefined) {
       if (msg.senderUserId !== user.id) {
@@ -724,28 +890,46 @@ export class TeamChatService implements OnModuleInit {
   async toggleReaction(companyId: string, messageId: string, userId: string, emoji: string) {
     const clean = String(emoji || '').trim();
     if (!clean) throw new BadRequestException('Emoji is required.');
-    const msg = await this.messageRepo.findOne({ where: { id: messageId, companyId, isDeleted: false } });
-    if (!msg) throw new NotFoundException('Message not found.');
-    await this.assertAccess(companyId, msg.channelId, userId);
+    if (clean.length > MAX_EMOJI || /\s/.test(clean)) throw new BadRequestException('Pick one emoji.');
+    const found = await this.messageRepo.findOne({ where: { id: messageId, companyId, isDeleted: false } });
+    if (!found) throw new NotFoundException('Message not found.');
+    const { ch } = await this.assertAccess(companyId, found.channelId, userId);
+    if (ch.isArchived) throw new BadRequestException('This channel is archived. Restore it to react.');
 
-    const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
-    const users = new Set<string>(reactions[clean] || []);
-    if (users.has(userId)) {
-      users.delete(userId);
-    } else {
-      users.add(userId);
-    }
-    if (users.size === 0) {
-      delete reactions[clean];
-    } else {
-      reactions[clean] = Array.from(users);
-    }
-
-    msg.reactions = reactions;
-    const saved = await this.messageRepo.save(msg);
+    // Read and write under a row lock, so two people reacting at once both count.
+    const saved = await this.messageRepo.manager.transaction(async (em) => {
+      const msg = await em.findOne(ChatMessage, {
+        where: { id: messageId, companyId, isDeleted: false },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!msg) throw new NotFoundException('Message not found.');
+      const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
+      const users = new Set<string>(reactions[clean] || []);
+      if (users.has(userId)) {
+        users.delete(userId);
+      } else {
+        users.add(userId);
+      }
+      if (users.size === 0) {
+        delete reactions[clean];
+      } else {
+        reactions[clean] = Array.from(users);
+      }
+      msg.reactions = reactions;
+      return em.save(msg);
+    });
     const payload = { id: saved.id, channelId: saved.channelId, parentId: saved.parentId, reactions: saved.reactions };
-    this.gateway.sendToChannel(msg.channelId, 'team_chat:reaction', payload);
+    this.gateway.sendToChannel(saved.channelId, 'team_chat:reaction', payload);
     return payload;
+  }
+
+  private messagePayload(m: ChatMessage) {
+    return {
+      ...m,
+      replyCount: 0,
+      createdAt: m.createdAt.toISOString(),
+      updatedAt: m.updatedAt.toISOString(),
+    };
   }
 
   async getChannelMembers(companyId: string, channelId: string, userId: string) {

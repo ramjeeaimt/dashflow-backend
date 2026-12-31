@@ -13,14 +13,8 @@ export class CreateLeaveDto {
   @IsDateString()
   endDate: string;
 
-  @IsString()
-  @IsEnum(['PENDING', 'APPROVED', 'REJECTED', 'pending', 'approved', 'rejected'])
-  @IsOptional()
-  status?: string;
-
-  @IsString()
-  @IsOptional()
-  adminComment?: string;
+  // No `status` or `adminComment` here: a new request is always PENDING and only
+  // HR writes the comment (unknown fields are stripped by the global ValidationPipe).
 
   @IsNotEmpty()
   @IsString()

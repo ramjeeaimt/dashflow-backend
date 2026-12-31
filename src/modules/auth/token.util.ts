@@ -3,8 +3,11 @@ import { createHmac, timingSafeEqual } from 'crypto';
 /** Same fallback for signing and checking, and only outside production. */
 const DEV_SECRET = 'dashflow-local-development-only';
 
-/** How long a login lasts when JWT_EXPIRES_IN is not set. */
-export const DEFAULT_TOKEN_TTL = '365d';
+/**
+ * How long a login lasts when JWT_EXPIRES_IN is not set (was 365 days). The
+ * phone app signs back in with Face ID / fingerprint when it runs out.
+ */
+export const DEFAULT_TOKEN_TTL = '30d';
 
 /** "Sign in as" sessions are for a quick look, not for keeping. */
 export const IMPERSONATION_TTL = '8h';

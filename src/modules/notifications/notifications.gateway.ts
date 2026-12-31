@@ -59,11 +59,33 @@ export class NotificationsGateway implements OnGatewayInit, OnGatewayConnection,
 
     handleConnection(client: Socket) {
         client.join(`user_${client.data.user.id}`);
+        // Cut the connection when the login token runs out; the website then
+        // reconnects with its new token.
+        const left = this.msUntilExpiry(client.data.token);
+        if (left !== null) {
+            client.data.expiryTimer = setTimeout(() => client.disconnect(true), Math.max(left, 0));
+        }
         this.logger.log(`Client connected: ${client.id}`);
     }
 
     handleDisconnect(client: Socket) {
+        if (client.data?.expiryTimer) clearTimeout(client.data.expiryTimer);
         this.logger.log(`Client disconnected: ${client.id}`);
+    }
+
+    /** Milliseconds until the JWT `exp` (already verified at connect), or null when it has none. */
+    private msUntilExpiry(token: string): number | null {
+        try {
+            const part = String(token || '').split('.')[1];
+            if (!part) return null;
+            const payload = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+            const exp = Number(payload?.exp);
+            if (!Number.isFinite(exp) || exp <= 0) return null;
+            // setTimeout tops out near 24.8 days.
+            return Math.min(exp * 1000 - Date.now(), 2_000_000_000);
+        } catch {
+            return null;
+        }
     }
 
     /** Kept for older clients. The room always comes from the login, never the message. */

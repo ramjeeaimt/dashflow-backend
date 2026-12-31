@@ -655,6 +655,8 @@ export class JobOffer extends Stamped {
   status: string;
 
   @Column({ type: 'varchar', nullable: true }) createdByName: string | null;
+  /** Who drafted the offer: they may not approve it themselves. */
+  @Column({ type: 'uuid', nullable: true }) createdById: string | null;
   @Column({ type: 'varchar', nullable: true }) approvedByName: string | null;
   @Column({ type: 'timestamptz', nullable: true }) approvedAt: Date | null;
 

@@ -8,6 +8,7 @@ import {
 import { Injectable } from '@nestjs/common';
 import { User } from '../users/user.entity';
 import { Role } from './role.entity';
+import { companyIdOf, isAdminRole, isPlatformAdmin, rolesInCompany } from '../../common/platform';
 
 export enum Action {
   Manage = 'manage',
@@ -21,21 +22,53 @@ export type Subjects = any;
 
 export type AppAbility = MongoAbility<[Action, Subjects]>;
 
+const PLACEHOLDER = /^\$\{user\.([A-Za-z0-9_]+)\}$/;
+const ANY_PLACEHOLDER = /\$\{user\.([A-Za-z0-9_]+)\}/g;
+// A placeholder written without quotes (`{"age": ${user.age}}`) is quoted
+// first so the text parses; the value then goes back in with its own type.
+const BARE_PLACEHOLDER = /(?<!")\$\{user\.([A-Za-z0-9_]+)\}(?!")/g;
+
+/**
+ * A permission's conditions with `${user.field}` placeholders filled in. The
+ * JSON is parsed first and only whole string values are swapped, so a quote in
+ * a user's own field (a name, say) can never change the rule. Bad JSON: null.
+ */
+function conditionsFor(permission: { id?: string; conditions?: string }, user: any): any {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(String(permission.conditions).replace(BARE_PLACEHOLDER, '"${user.$1}"'));
+  } catch (e) {
+    console.error(`Failed to parse conditions for permission ${permission.id}:`, e);
+    return null;
+  }
+  const fill = (value: any): any => {
+    if (typeof value === 'string') {
+      const match = value.match(PLACEHOLDER);
+      if (match) return user?.[match[1]] ?? null;
+      return value.replace(ANY_PLACEHOLDER, (_m, field) => String(user?.[field] ?? ''));
+    }
+    if (Array.isArray(value)) return value.map(fill);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fill(v)]));
+    }
+    return value;
+  };
+  return fill(parsed);
+}
+
 @Injectable()
 export class AbilityFactory {
   createForUser(user: User) {
     const { can, build } = new AbilityBuilder<AppAbility>(createMongoAbility);
-    console.log(`[AbilityFactory] Creating ability for user: ${user.email} (ID: ${user.id})`);
-    if (user.roles) {
-      console.log(`[AbilityFactory] User roles: ${user.roles.map(r => r.name).join(', ')}`);
-    }
-    const isAdmin = (user.email && ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email.toLowerCase())) ||
-      user.roles?.some((role) =>
-        ['super admin', 'admin', 'Super Admin', 'Admin', 'ADMIN'].includes(role.name)
-      );
+    // Only the active company's roles count (plus global and shared ones). A
+    // user loaded fresh from the database carries every company's roles, so
+    // filter here too, not only in JwtStrategy.
+    const companyId = companyIdOf(user);
+    const roles: Role[] = rolesInCompany(user, companyId);
+    // Admin by the role's "Admin role" flag or (older data) its name.
+    const isAdmin = isPlatformAdmin(user) || roles.some((role) => isAdminRole(role, companyId));
 
     if (isAdmin) {
-      console.log(`[AbilityFactory] Admin bypass GRANTED for ${user.email}`);
       can(Action.Manage, 'all');
       // Explicitly grant attendance to resolve any subject-matching issues
       can(Action.Manage, 'attendance' as any);
@@ -53,37 +86,16 @@ export class AbilityFactory {
       can(Action.Read, 'task' as any);
     }
 
-    if (user.roles) {
-      user.roles.forEach((role: Role) => {
+    if (roles.length) {
+      roles.forEach((role: Role) => {
         if (role.permissions) {
           role.permissions.forEach((permission) => {
             const action = permission.action as Action;
             const resource = permission.resource;
 
             if (permission.conditions) {
-              // Parse and replace placeholders in conditions
-              let conditionsStr = permission.conditions;
-
-              if (conditionsStr.includes('${user.')) {
-                const matches = conditionsStr.match(/\${user\.([^}]+)}/g);
-                if (matches) {
-                  matches.forEach((match) => {
-                    const field = match.replace('${user.', '').replace('}', '');
-                    const value = user[field];
-                    conditionsStr = conditionsStr.replace(match, value);
-                  });
-                }
-              }
-
-              try {
-                const conditions = JSON.parse(conditionsStr);
-                can(action, resource, conditions);
-              } catch (e) {
-                console.error(
-                  `Failed to parse conditions for permission ${permission.id}:`,
-                  e,
-                );
-              }
+              const conditions = conditionsFor(permission, user);
+              if (conditions) can(action, resource, conditions);
             } else {
               can(action, resource);
             }
@@ -99,26 +111,8 @@ export class AbilityFactory {
         const resource = permission.resource;
 
         if (permission.conditions) {
-          let conditionsStr = permission.conditions;
-          if (conditionsStr.includes('${user.')) {
-            const matches = conditionsStr.match(/\${user\.([^}]+)}/g);
-            if (matches) {
-              matches.forEach((match) => {
-                const field = match.replace('${user.', '').replace('}', '');
-                const value = user[field];
-                conditionsStr = conditionsStr.replace(match, value);
-              });
-            }
-          }
-          try {
-            const conditions = JSON.parse(conditionsStr);
-            can(action, resource, conditions);
-          } catch (e) {
-            console.error(
-              `Failed to parse conditions for direct permission ${permission.id}:`,
-              e,
-            );
-          }
+          const conditions = conditionsFor(permission, user);
+          if (conditions) can(action, resource, conditions);
         } else {
           can(action, resource);
         }

@@ -104,6 +104,12 @@ export class OffboardingController {
     return this.service.updateChecklist(req.user, id, dto);
   }
 
+  @Get(':id/encashment')
+  @ManageExits()
+  encashment(@Request() req: any, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.encashmentSuggestion(req.user, id);
+  }
+
   @Patch(':id/complete')
   @ManageExits()
   complete(@Request() req: any, @Param('id', ParseUUIDPipe) id: string, @Body(Valid) dto: CompleteExitDto) {

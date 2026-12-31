@@ -6,7 +6,9 @@ export class LoggerMiddleware implements NestMiddleware {
     private logger = new Logger('HTTP');
 
     use(request: Request, response: Response, next: NextFunction): void {
-        const { ip, method, originalUrl } = request;
+        const { ip, method } = request;
+        // Query strings can carry tokens or emails: log the path only.
+        const originalUrl = String(request.originalUrl || '').split('?')[0];
         const userAgent = request.get('user-agent') || '';
         const startTime = Date.now();
 

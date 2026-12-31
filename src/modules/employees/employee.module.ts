@@ -2,6 +2,8 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Employee } from './employee.entity';
 import { Company } from '../companies/company.entity';
+import { User } from '../users/user.entity';
+import { HrSettings } from '../hr/hr.entities';
 import { EmployeeService } from './employee.service';
 import { EmployeeController } from './employee.controller';
 import { EmployeeListener } from './listeners/employee.listener';
@@ -13,7 +15,7 @@ import { MailModule } from '../mail/mail.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Employee, Company]),
+    TypeOrmModule.forFeature([Employee, Company, HrSettings, User]),
     UserModule,
     AccessControlModule,
     NotificationsModule,

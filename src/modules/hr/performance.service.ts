@@ -120,8 +120,18 @@ export class PerformanceService {
     if (id) {
       const row = await this.goals.findOne({ where: { id } });
       if (!row) throw new NotFoundException('Goal not found');
-      await this.canManageGoalsOf(user, row.employeeId);
+      const owner = await this.canManageGoalsOf(user, row.employeeId);
       const { employeeId, ...rest } = dto;
+      // After the self review, progress is the manager's (or HR's) call, not the employee's.
+      if (rest.progress !== undefined && rest.progress !== row.progress && row.cycleId && !this.ctx.isHr(user)) {
+        const me = await this.ctx.me(user);
+        if (me && me.id === owner.id) {
+          const review = await this.reviews.findOne({ where: { cycleId: row.cycleId, employeeId: owner.id } });
+          if (review && review.status !== 'self_review') {
+            throw new ForbiddenException('Your self review is in. Your manager now confirms goal progress.');
+          }
+        }
+      }
       Object.assign(row, rest);
       if (row.progress >= 100) row.status = 'done';
       return this.goals.save(row);
@@ -208,8 +218,14 @@ export class PerformanceService {
     this.ctx.assertSameCompany(user, row.companyId);
     const isHr = this.ctx.isHr(user);
     const me = await this.ctx.me(user);
+    // Nobody rates themselves, HR included.
+    if (me && row.employeeId === me.id) throw new ForbiddenException('You cannot write the manager review of your own review');
     if (!isHr && (!me || row.reviewerEmployeeId !== me.id)) throw new ForbiddenException('You are not the reviewer');
     if (row.status === 'completed') throw new BadRequestException('This review is already complete');
+    // The employee's self review comes first. HR may skip it on purpose.
+    if (row.status !== 'manager_review' && !(isHr && dto.skipSelfReview)) {
+      throw new BadRequestException('Wait for the self review first' + (isHr ? ' (or choose to skip it)' : ''));
+    }
     Object.assign(row, {
       managerRating: dto.rating,
       managerComments: dto.comments,
@@ -225,12 +241,19 @@ export class PerformanceService {
 
   async finalize(user: any, id: string, dto: FinalizeReviewDto) {
     this.ctx.assertHr(user);
-    const row = await this.reviews.findOne({ where: { id } });
-    if (!row) throw new NotFoundException('Review not found');
+    // Same checks as the other review steps: a closed cycle stays as it is.
+    const row = await this.reviewOrFail(id);
     this.ctx.assertSameCompany(user, row.companyId);
+    const me = await this.ctx.me(user);
+    if (me && row.employeeId === me.id) throw new ForbiddenException('You cannot set the final rating of your own review');
+    const changed = row.finalRating !== dto.finalRating || row.status !== 'completed';
     row.finalRating = dto.finalRating;
     if (dto.recommendedIncrementPercent !== undefined) row.recommendedIncrementPercent = dto.recommendedIncrementPercent;
     row.status = 'completed';
-    return this.reviews.save(row);
+    const saved = await this.reviews.save(row);
+    if (changed) {
+      await this.ctx.notifyEmployee(row.employee, 'Your review is final', 'HR has set the final rating of your performance review. Open Performance to see it.', { type: 'PERFORMANCE', reviewId: row.id }, 'push');
+    }
+    return saved;
   }
 }

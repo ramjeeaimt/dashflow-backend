@@ -3,6 +3,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Company } from '../../companies/company.entity';
+import { User } from '../../users/user.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { MailService } from '../../mail/mail.service';
 
@@ -15,7 +16,78 @@ export class EmployeeListener {
     private readonly mailService: MailService,
     @InjectRepository(Company)
     private readonly companyRepository: Repository<Company>,
+    @InjectRepository(User)
+    private readonly userRepository: Repository<User>,
   ) {}
+
+  /** This company's admins and HR, minus the person who acted. */
+  private async adminIds(companyId: string, exceptUserId?: string): Promise<string[]> {
+    if (!companyId) return [];
+    const rows = await this.userRepository.createQueryBuilder('user')
+      .leftJoin('user.company', 'main')
+      .leftJoin('user.companies', 'extra')
+      .innerJoin('user.roles', 'role')
+      .leftJoin('role.company', 'roleCompany')
+      .where('(main.id = :companyId OR extra.id = :companyId)', { companyId })
+      .andWhere('(roleCompany.id = :companyId OR roleCompany.id IS NULL)', { companyId })
+      .andWhere('user.isActive = true')
+      .andWhere('LOWER(TRIM(role.name)) IN (:...names)', { names: ['admin', 'administrator', 'owner', 'hr', 'hr manager', 'hr admin', 'ceo', 'founder', 'ceo & founder'] })
+      .select(['user.id'])
+      .distinct(true)
+      .getMany();
+    return rows.map((u) => u.id).filter((id) => id && id !== exceptUserId);
+  }
+
+  private async push(companyId: string, userIds: string[], title: string, message: string, metadata: any) {
+    const ids = [...new Set(userIds.filter(Boolean))];
+    if (!ids.length) return;
+    await this.notificationsService.send({
+      title, message, type: 'push',
+      recipientFilter: 'custom',
+      recipientIds: ids,
+      companyId,
+      metadata,
+    } as any);
+  }
+
+  private async nameOf(userId?: string | null): Promise<string> {
+    if (!userId) return 'An employee';
+    const u = await this.userRepository.findOne({ where: { id: userId }, select: ['id', 'firstName', 'lastName', 'email'] });
+    return [u?.firstName, u?.lastName].filter(Boolean).join(' ').trim() || u?.email || 'An employee';
+  }
+
+  /** Status changes are told to the other admins (a record of who ended whose access) and, while they still work here, to the person. */
+  @OnEvent('employee.status.changed', { async: true })
+  async handleStatusChanged(payload: {
+    employeeId: string; userId?: string | null; companyId: string; from?: string | null; to: string;
+    exited: boolean; actorUserId?: string; actorName?: string;
+  }) {
+    try {
+      const name = await this.nameOf(payload.userId);
+      const by = payload.actorName ? ` by ${payload.actorName}` : '';
+      await this.push(payload.companyId, await this.adminIds(payload.companyId, payload.actorUserId),
+        'Employee status changed', `${name}: ${payload.from || 'none'} to ${payload.to}${by}.${payload.exited ? ' Their login is turned off.' : ''}`,
+        { type: 'employee_status', employeeId: payload.employeeId, severity: payload.exited ? 'warning' : 'info' });
+      if (!payload.exited && payload.userId && payload.userId !== payload.actorUserId) {
+        await this.push(payload.companyId, [payload.userId], 'Your status changed',
+          `Your employee status is now ${payload.to}.`, { type: 'employee_status' });
+      }
+    } catch (err) {
+      this.logger.error(`[EmployeeListener] Status change notice failed: ${err.message}`);
+    }
+  }
+
+  @OnEvent('employee.removed', { async: true })
+  async handleRemoved(payload: { employeeId: string; userId?: string | null; companyId: string; actorUserId?: string; actorName?: string }) {
+    try {
+      const name = await this.nameOf(payload.userId);
+      await this.push(payload.companyId, await this.adminIds(payload.companyId, payload.actorUserId),
+        'Employee removed', `${name} was removed${payload.actorName ? ` by ${payload.actorName}` : ''}.`,
+        { type: 'employee_removed', employeeId: payload.employeeId, severity: 'warning' });
+    } catch (err) {
+      this.logger.error(`[EmployeeListener] Removal notice failed: ${err.message}`);
+    }
+  }
 
   private async getAdminEmails(companyId: string): Promise<string[]> {
     const adminEmails: string[] = [];
@@ -67,7 +139,9 @@ export class EmployeeListener {
           employeeId: payload.employeeId,
           email: payload.email,
           companyName: payload.companyName,
-          password: payload.password || 'welcome123',
+          // Email only (NotificationsService keeps it out of history and push).
+          // No made-up default: if none was set, the email shows no password.
+          ...(payload.password ? { password: payload.password } : {}),
         },
       });
 

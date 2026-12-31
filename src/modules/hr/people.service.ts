@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { OnEvent } from '@nestjs/event-emitter';
-import { In, Not, Repository } from 'typeorm';
+import { In, IsNull, Not, Repository } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
 import { Department } from '../departments/department.entity';
 import { Designation } from '../designations/designation.entity';
@@ -18,10 +18,12 @@ import {
   EmployeeHistory,
   EmployeeOnboarding,
   EmployeePrivateDetails,
+  PerformanceReview,
   PromotionRequest,
   SalaryStructure,
 } from './hr.entities';
 import { HrContext, dateOnly, employeeName, todayIst } from './hr.common';
+import { isCompanyAdmin } from '../../common/platform';
 import {
   AssetAssignDto,
   AssetDto,
@@ -66,6 +68,7 @@ export class PeopleService {
     @InjectRepository(Department) private readonly departments: Repository<Department>,
     @InjectRepository(Designation) private readonly designations: Repository<Designation>,
     @InjectRepository(PromotionRequest) private readonly promotions: Repository<PromotionRequest>,
+    @InjectRepository(PerformanceReview) private readonly reviews: Repository<PerformanceReview>,
   ) {}
 
   // ── Private details ─────────────────────────────────────────────────────
@@ -88,6 +91,23 @@ export class PeopleService {
     const clean: any = {};
     for (const [k, v] of Object.entries(dto)) clean[k] = typeof v === 'string' ? (v.trim() || null) : v;
     const row = await this.details.save({ ...(existing || {}), ...clean, employeeId: emp.id, companyId: emp.companyId });
+    // Payroll pays into these. A change by the employee is flagged to HR (so a
+    // change from a taken-over login is caught); a change by HR is told to the employee.
+    const payFields = ['bankAccountNumber', 'bankIfsc', 'bankName', 'bankAccountHolder', 'pan'];
+    const changed = payFields.filter((k) => clean[k] !== undefined && (clean[k] || null) !== ((existing as any)?.[k] || null));
+    const hadDetails = existing && payFields.some((k) => (existing as any)[k]);
+    if (changed.length && hadDetails) {
+      const what = changed.some((k) => k.startsWith('bank')) ? 'bank details' : 'PAN';
+      if (emp.userId === user?.id) {
+        await this.ctx.notifyHr(emp.companyId, 'Bank details changed',
+          `${employeeName(emp)} changed their ${what}. Check them before the next payroll.`,
+          { type: 'BANK_DETAILS_CHANGED', employeeId: emp.id });
+      } else {
+        await this.ctx.notifyEmployee(emp, 'Your bank details changed',
+          `${this.ctx.actorName(user)} updated your ${what}. If this looks wrong, tell HR.`,
+          { type: 'BANK_DETAILS_CHANGED' }, 'both');
+      }
+    }
     // Filling in ID and bank details finishes that onboarding step
     if (row.pan && row.bankAccountNumber && row.bankIfsc) {
       await this.tickOnboarding(emp.id, 'personal_details', employeeName(emp));
@@ -139,6 +159,24 @@ export class PeopleService {
         companyId: emp.companyId, employeeId: emp.id, type: 'manager_change',
         effectiveDate: todayIst(), before, after, createdByName: this.ctx.actorName(user),
       }));
+      // Open reviews move to the new manager.
+      await this.reviews.update(
+        { employeeId: emp.id, status: Not('completed') },
+        { reviewerEmployeeId: emp.reportingManagerId || null },
+      );
+      const tellEmployee = emp.userId !== user?.id;
+      if (emp.reportingManagerId) {
+        if (tellEmployee) await this.ctx.notifyEmployee(emp, 'Your reporting manager changed',
+          `You now report to ${after.reportingManager}.`, { type: 'MANAGER_CHANGE' }, 'push');
+        const mgr = await this.ctx.employees.findOne({ where: { id: emp.reportingManagerId } });
+        if (mgr?.userId && mgr.userId !== user?.id) {
+          await this.ctx.notifyUsers(emp.companyId, [mgr.userId], 'New team member',
+            `${employeeName(emp)} now reports to you.`, { type: 'MANAGER_CHANGE', employeeId: emp.id }, 'push');
+        }
+      } else if (tellEmployee) {
+        await this.ctx.notifyEmployee(emp, 'Your reporting manager changed',
+          'You no longer have a reporting manager on record.', { type: 'MANAGER_CHANGE' }, 'push');
+      }
     }
     return this.employmentView(emp);
   }
@@ -171,6 +209,23 @@ export class PeopleService {
   async addCareerEvent(user: any, employeeId: string, dto: CareerEventDto) {
     this.ctx.assertHr(user);
     const emp = await this.ctx.employee(user, employeeId);
+    // With CEO/Founder approval on, pay and designation changes become a
+    // pending request instead of applying straight away.
+    if (
+      (dto.type === 'salary_revision' || dto.type === 'promotion') &&
+      !(await this.mayDecidePromotions(user, emp.companyId)) &&
+      (await this.ctx.settings(emp.companyId)).promotionRequiresApproval
+    ) {
+      if (dto.type === 'salary_revision' && dto.newSalary == null) throw new BadRequestException('Give the new monthly salary');
+      if (dto.type === 'promotion' && !dto.designationId) throw new BadRequestException('Choose the new designation');
+      const request = await this.submitPromotionRequest(user, {
+        employeeId: emp.id,
+        revisedSalary: dto.newSalary != null ? String(dto.newSalary) : undefined,
+        newDesignationId: dto.type === 'promotion' ? dto.designationId : undefined,
+        effectiveDate: dto.effectiveDate?.slice(0, 10),
+      });
+      return { pendingApproval: true, message: 'Sent for CEO / Founder approval.', request };
+    }
     const before: any = {};
     const after: any = {};
     const salaryNow = Number(String(emp.salary || '0').replace(/[^\d.]/g, '')) || 0;
@@ -254,11 +309,19 @@ export class PeopleService {
 
   // ── Promotion & Salary Revision Approval Queue ─────────────────────────
 
+  /** HR and CEO/Founder see the company's queue; anyone else only their own approved rows. */
   async listPromotionRequests(user: any, employeeId?: string, status?: string) {
     const companyId = this.ctx.companyId(user);
     const where: any = { companyId };
-    if (employeeId) where.employeeId = employeeId;
-    if (status) where.status = status;
+    if (this.ctx.isHr(user) || this.ctx.isCeoOrFounder(user)) {
+      if (employeeId) where.employeeId = employeeId;
+      if (status) where.status = status;
+    } else {
+      const me = await this.ctx.me(user);
+      if (!me) return [];
+      where.employeeId = me.id;
+      where.status = 'approved';
+    }
     return this.promotions.find({ where, order: { createdAt: 'DESC' } });
   }
 
@@ -274,7 +337,9 @@ export class PeopleService {
     let newDesig: Designation | null = null;
     if (body.newDesignationId) {
       newDesig = await this.designations.findOne({ where: { id: body.newDesignationId } });
-      if (!newDesig) throw new NotFoundException('Designation not found');
+      if (!newDesig || (newDesig.companyId && newDesig.companyId !== emp.companyId)) {
+        throw new NotFoundException('Designation not found');
+      }
     }
     const row = await this.promotions.save(
       this.promotions.create({
@@ -290,7 +355,7 @@ export class PeopleService {
         previousDesignationName: emp.designation?.name || null,
         newDesignationId: newDesig?.id || emp.designationId || null,
         newDesignationName: newDesig?.name || emp.designation?.name || null,
-        effectiveDate: body.effectiveDate || todayIst(),
+        effectiveDate: dateOnly(body.effectiveDate) || todayIst(),
         status: 'pending',
       }),
     );
@@ -299,6 +364,17 @@ export class PeopleService {
       `${this.ctx.actorName(user)} sent a promotion / salary revision request for ${employeeName(emp)}.`,
       { type: 'PROMOTION_REQUEST', id: row.id });
     return row;
+  }
+
+  /**
+   * CEO / Founder decide promotions and pay changes. A company admin may too
+   * while the company's "admin bypasses promotion approval" setting is on.
+   */
+  /** CEO/Founder, or a company admin when the company allows it. */
+  async mayDecidePromotions(user: any, companyId: string | null | undefined) {
+    if (this.ctx.isCeoOrFounder(user)) return true;
+    if (!companyId || !isCompanyAdmin(user)) return false;
+    return !!(await this.ctx.settings(companyId)).adminBypassesPromotionApproval;
   }
 
   /** Tell whoever raised a promotion request how it was decided. */
@@ -310,7 +386,7 @@ export class PeopleService {
   }
 
   async approvePromotionRequest(user: any, requestId: string, reviewNote?: string) {
-    if (!this.ctx.isCeoOrFounder(user)) {
+    if (!(await this.mayDecidePromotions(user, this.ctx.companyId(user)))) {
       throw new ForbiddenException('Only CEO or Founder can approve promotions and salary revisions.');
     }
     const companyId = this.ctx.companyId(user);
@@ -320,13 +396,30 @@ export class PeopleService {
       throw new BadRequestException(`Request is already ${reqRow.status}`);
     }
     const emp = await this.ctx.employee(user, reqRow.employeeId);
-    if (reqRow.newDesignationId) {
-      emp.designationId = reqRow.newDesignationId;
+    if (emp.userId && emp.userId === user?.id && !this.ctx.isSuperAdmin(user)) {
+      throw new ForbiddenException('You cannot approve your own promotion or salary revision.');
     }
-    if (reqRow.revisedSalary) {
+    const salaryNow = Number(String(emp.salary || '0').replace(/[^\d.]/g, '')) || 0;
+    const before: any = {};
+    const after: any = {};
+    if (reqRow.newDesignationId && reqRow.newDesignationId !== emp.designationId) {
+      const des = await this.designations.findOne({ where: { id: reqRow.newDesignationId } });
+      if (!des || (des.companyId && des.companyId !== emp.companyId)) throw new NotFoundException('Designation not found');
+      before.designation = emp.designation?.name || null;
+      after.designation = des.name;
+      // Both: the loaded relation would otherwise be saved back over the new id.
+      emp.designationId = des.id;
+      emp.designation = des;
+    }
+    const newSalary = reqRow.revisedSalary ? Number(String(reqRow.revisedSalary).replace(/[^\d.]/g, '')) : null;
+    if (newSalary != null && Number.isFinite(newSalary) && newSalary !== salaryNow) {
+      before.salary = salaryNow;
+      after.salary = newSalary;
+      if (salaryNow > 0) after.changePercent = Math.round(((newSalary - salaryNow) / salaryNow) * 1000) / 10;
       emp.salary = String(reqRow.revisedSalary);
     }
-    await this.ctx.employees.save(emp);
+    await this.ctx.employees.update({ id: emp.id }, { designationId: emp.designationId, salary: emp.salary } as any);
+    await this.recordPayChange(emp, before, after, dateOnly(reqRow.effectiveDate) || todayIst(), this.ctx.actorName(user), reviewNote || null);
     reqRow.status = 'approved';
     reqRow.reviewedByUserId = user?.id || null;
     reqRow.reviewedByName = this.ctx.actorName(user);
@@ -338,7 +431,7 @@ export class PeopleService {
   }
 
   async rejectPromotionRequest(user: any, requestId: string, reviewNote?: string) {
-    if (!this.ctx.isCeoOrFounder(user)) {
+    if (!(await this.mayDecidePromotions(user, this.ctx.companyId(user)))) {
       throw new ForbiddenException('Only CEO or Founder can reject promotions and salary revisions.');
     }
     const companyId = this.ctx.companyId(user);
@@ -355,6 +448,52 @@ export class PeopleService {
     const saved = await this.promotions.save(reqRow);
     await this.tellRequester(saved, 'rejected', user);
     return saved;
+  }
+
+  /**
+   * After a salary or designation change: the salary structure follows the new
+   * pay (statutory payroll reads it), a career-history row is written and the
+   * employee is told (no amounts in the message).
+   */
+  private async recordPayChange(emp: Employee, before: any, after: any, effectiveDate: string, byName: string, note: string | null) {
+    if (!Object.keys(after).length) return null;
+    if (after.salary != null) {
+      const structure = await this.structures.findOne({ where: { employeeId: emp.id } });
+      if (structure) {
+        structure.monthlyGross = Number(after.salary);
+        structure.effectiveFrom = effectiveDate;
+        await this.structures.save(structure);
+      }
+    }
+    const type = after.designation ? 'promotion' : 'salary_revision';
+    const row = await this.history.save(this.history.create({
+      companyId: emp.companyId, employeeId: emp.id, type,
+      effectiveDate, before, after, note, createdByName: byName,
+    }));
+    await this.ctx.notifyEmployee(emp,
+      type === 'promotion' ? 'Congratulations on your promotion' : 'Your salary has been revised',
+      `Effective ${effectiveDate}. See My HR Profile for details.`,
+      { type: 'CAREER_EVENT', id: row.id }, 'push');
+    return row;
+  }
+
+  /** A direct edit of salary or designation on the employee screen (PUT /employees/:id). */
+  @OnEvent('employee.pay.changed', { async: true })
+  async onPayChanged(payload: { employeeId: string; before: any; after: any; byName?: string; actorUserId?: string }) {
+    try {
+      const emp = await this.ctx.employees.findOne({ where: { id: payload.employeeId }, relations: ['user'] });
+      if (!emp) return;
+      const after = { ...(payload.after || {}) };
+      const before = { ...(payload.before || {}) };
+      if (after.salary != null && Number(before.salary) > 0) {
+        after.changePercent = Math.round(((Number(after.salary) - Number(before.salary)) / Number(before.salary)) * 1000) / 10;
+      }
+      // The person who made the change is not told about it.
+      const target = payload.actorUserId && emp.userId === payload.actorUserId ? { ...emp, userId: null } as any : emp;
+      await this.recordPayChange(target, before, after, todayIst(), payload.byName || 'HR', null);
+    } catch (err) {
+      this.logger.warn(`Could not record the pay change: ${err?.message}`);
+    }
   }
 
   // ── Onboarding ──────────────────────────────────────────────────────────
@@ -542,7 +681,12 @@ export class PeopleService {
     if (!row) throw new NotFoundException('Asset not found');
     this.ctx.assertSameCompany(user, row.companyId);
     if (row.status === 'assigned') throw new BadRequestException('Take the asset back before deleting it');
-    await this.assignments.delete({ assetId: id });
+    // An asset that was ever issued is retired, not deleted, so who had it stays on record.
+    if (await this.assignments.count({ where: { assetId: id } })) {
+      row.status = 'retired';
+      await this.assets.save(row);
+      return { deleted: false, retired: true };
+    }
     await this.assets.remove(row);
     return { deleted: true };
   }
@@ -571,7 +715,7 @@ export class PeopleService {
     if (!row) throw new NotFoundException('Asset not found');
     this.ctx.assertSameCompany(user, row.companyId);
     if (row.status !== 'assigned') throw new BadRequestException('This asset is not assigned to anyone');
-    const open = await this.assignments.findOne({ where: { assetId: id, returnedAt: null as any }, order: { assignedAt: 'DESC' } });
+    const open = await this.assignments.findOne({ where: { assetId: id, returnedAt: IsNull() }, order: { assignedAt: 'DESC' } });
     if (open) {
       Object.assign(open, { returnedAt: new Date(), returnCondition: dto.condition, note: [open.note, dto.note].filter(Boolean).join(' | ') || null });
       await this.assignments.save(open);

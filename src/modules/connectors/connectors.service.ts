@@ -18,11 +18,12 @@ import { Attendance } from '../attendance/attendance.entity';
 import { Leave } from '../leaves/leave.entity';
 import { Expense } from '../finance/entities/expense.entity';
 import { UserService } from '../users/user.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { HrContext } from '../hr/hr.common';
 import { AbilityFactory, Action } from '../access-control/ability.factory';
 import { hasLeft, normalizeTaskStatus, TaskActor, TasksService } from '../projects/tasks.service';
 import { isActiveProject } from '../projects/projects.service';
-import { isPlatformAdmin } from '../../common/platform';
+import { isCompanyAdmin, isPlatformAdmin, rolesInCompany } from '../../common/platform';
 import { subscriptionState } from '../../common/plans';
 
 /** The person behind a token, as they stand right now. */
@@ -76,7 +77,45 @@ export class ConnectorsService {
     private readonly tasks: TasksService,
     private readonly abilities: AbilityFactory,
     private readonly hrContext: HrContext,
+    private readonly notifications: NotificationsService,
   ) {}
+
+  /** In-app notice (bell + push) to these users of the company; never the actor, never nobody. */
+  private notify(companyId: string, userIds: string[], actorId: string | null, title: string, message: string, type: string, extra: Record<string, any> = {}) {
+    const ids = [...new Set(userIds.filter((id) => id && id !== actorId))];
+    if (!ids.length) return;
+    this.notifications
+      .send({
+        title,
+        message,
+        type: 'realtime',
+        recipientFilter: 'custom',
+        recipientIds: ids,
+        companyId,
+        sentById: actorId || undefined,
+        excludeUserIds: actorId ? [actorId] : undefined,
+        metadata: { type, ...extra },
+      })
+      .catch(() => undefined);
+  }
+
+  /** Company admins hear about a token waiting for them. */
+  private async notifyAdminsOfRequest(companyId: string, token: ConnectorToken, actorId: string | null, what: string) {
+    try {
+      const admins = await this.users.findCompanyAdmins(companyId);
+      this.notify(
+        companyId,
+        admins.map((u) => u.id),
+        actorId,
+        'API token waiting for approval',
+        `${token.createdByName || 'An employee'} ${what} "${token.name}". Approve or reject it on the Connectors page.`,
+        'CONNECTOR_TOKEN_REQUEST',
+        { tokenId: token.id },
+      );
+    } catch {
+      // never fail the request for a notice
+    }
+  }
 
   private hashToken(raw: string): string {
     return createHash('sha256').update(raw).digest('hex');
@@ -149,6 +188,9 @@ export class ConnectorsService {
       throw new UnauthorizedException('This workspace has been suspended.');
     }
     user.company = company;
+    // Loaded fresh, so the user carries every company's roles: keep only the
+    // ones that count in the token's company before working out its reach.
+    user.roles = rolesInCompany(user, token.companyId);
     const allowed = new Set(this.scopesFor(user).map((s) => s.key));
     return {
       user,
@@ -162,18 +204,9 @@ export class ConnectorsService {
     return (await this.ownerOf(token)).scopes;
   }
 
+  /** Admin of the active company only (shared company-scoped check), or a platform admin. */
   private isCompanyAdminUser(user: any): boolean {
-    if (isPlatformAdmin(user)) return true;
-    const names = [
-      user?.role?.name,
-      user?.role,
-      ...(Array.isArray(user?.roles) ? user.roles.map((r: any) => (typeof r === 'string' ? r : r?.name)) : []),
-    ]
-      .filter(Boolean)
-      .map((s: string) => String(s).toLowerCase());
-    return names.some((n) =>
-      ['admin', 'company admin', 'super admin', 'global owner', 'system admin', 'owner'].includes(n),
-    );
+    return isCompanyAdmin(user);
   }
 
   private getUserDisplayName(user: any): string {
@@ -329,6 +362,9 @@ export class ConnectorsService {
         : `${saved.createdByName} created token "${saved.name}"`,
       status: 'success',
     });
+    if (needsApproval) {
+      await this.notifyAdminsOfRequest(companyId, saved, user?.id || null, 'asked for the API token');
+    }
 
     return { ...this.toDto(saved), token: rawToken };
   }
@@ -383,6 +419,7 @@ export class ConnectorsService {
           summary: `${this.getUserDisplayName(user)} asked to add ${added.join(', ')} to token "${existing.name}" (pending admin approval)`,
           status: 'success',
         });
+        await this.notifyAdminsOfRequest(companyId, existing, user?.id || null, `asked to add ${added.join(', ')} to the API token`);
       }
     }
 
@@ -404,6 +441,19 @@ export class ConnectorsService {
         summary: `${this.getUserDisplayName(user)} ${body.approvalStatus} token "${existing.name}" (requested by ${existing.createdByName || 'employee'})`,
         status: 'success',
       });
+      if (existing.createdByUserId) {
+        this.notify(
+          companyId,
+          [existing.createdByUserId],
+          user?.id || null,
+          body.approvalStatus === 'approved' ? 'API token approved' : 'API token rejected',
+          body.approvalStatus === 'approved'
+            ? `Your API token "${existing.name}" was approved and works now.`
+            : `Your API token "${existing.name}" was rejected by ${this.getUserDisplayName(user)}.`,
+          'CONNECTOR_TOKEN_DECISION',
+          { tokenId: existing.id, status: body.approvalStatus },
+        );
+      }
     }
 
     if (body.dailyLimit !== undefined) {
@@ -806,8 +856,15 @@ export class ConnectorsService {
         const mine = reach.projects
           ? null
           : new Set(await this.tasks.projectIdsForEmployee(actor.employeeId, companyId));
-        const projects = await this.projectRepo.find({ where: { companyId }, order: { createdAt: 'DESC' } });
+        if (mine && !mine.size) return [];
         const includeInactive = Boolean(args?.includeInactive);
+        // Filter and cap in SQL; the active check needs the row, so read a
+        // bounded batch when inactive ones must be skipped.
+        const projects = await this.projectRepo.find({
+          where: { companyId, ...(mine ? { id: In([...mine]) } : {}) },
+          order: { createdAt: 'DESC' },
+          take: includeInactive ? limit : 500,
+        });
         return projects
           .filter((p) => (includeInactive || isActiveProject(p)) && (!mine || mine.has(p.id)))
           .slice(0, limit)
@@ -829,6 +886,8 @@ export class ConnectorsService {
           where: { companyId, isDeleted: false },
           relations: ['user', 'designation'],
           order: { createdAt: 'ASC' },
+          // HR sees everyone, so the cap is exact; others skip people who left.
+          take: reach.hr ? limit : 500,
         });
         return emps
           .filter((e) => reach.hr || (!hasLeft(e) && e.user?.isActive !== false))
@@ -883,7 +942,21 @@ export class ConnectorsService {
         }));
       }
       case 'list_expenses': {
-        return this.expenseRepo.find({ where: { companyId }, order: { createdAt: 'DESC' }, take: limit });
+        const rows = await this.expenseRepo.find({ where: { companyId }, order: { createdAt: 'DESC' }, take: limit });
+        // A small view, like the other tools (no attachments or internal ids).
+        return rows.map((e) => ({
+          id: e.id,
+          title: e.title,
+          description: e.description || null,
+          amount: e.amount,
+          currency: e.currency,
+          category: e.category,
+          type: e.type,
+          status: e.status,
+          date: e.date,
+          isClaim: e.isClaim,
+          employeeId: e.employeeId || null,
+        }));
       }
       default:
         throw new BadRequestException(`Unknown tool "${toolName}".`);

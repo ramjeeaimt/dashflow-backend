@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException,
+  ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Brackets, In } from 'typeorm';
+import { Repository, Brackets, In, Between, LessThanOrEqual, MoreThanOrEqual, IsNull } from 'typeorm';
 import { Payroll } from './entities/payroll.entity';
 import { Expense } from './entities/expense.entity';
 import { Company } from '../companies/company.entity';
@@ -9,9 +10,12 @@ import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
 import { User } from '../users/user.entity';
 import { Leave } from '../leaves/leave.entity';
+import { LeaveType } from '../hr/hr.entities';
 import { EmployeeExit } from '../offboarding/employee-exit.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PayrollExtrasService } from '../hr/payroll-extras.service';
+import { HrContext } from '../hr/hr.common';
+import { AuditLogService } from '../audit-logs/audit-log.service';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 let chromium: any;
@@ -35,6 +39,22 @@ function addDaysIso(iso: string, days: number): string {
 }
 
 // "Today" in IST, matching how the rest of the app treats dates
+/** Payslip PDF: what the admin's HTML may load (public https images, fonts and styles only). */
+const isSafePdfAsset = (url: string, type: string): boolean => {
+  if (url.startsWith('data:') || url === 'about:blank') return true;
+  if (!['image', 'font', 'stylesheet'].includes(type)) return false;
+  let host = '';
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return false;
+    host = u.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (/^\d+(\.\d+){3}$/.test(host) || host.includes(':') || host.startsWith('[')) return false; // raw IP addresses
+  return true;
+};
 const todayIst = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
 // Exits whose last working day is fixed: still serving notice, or gone.
@@ -79,6 +99,11 @@ export class FinanceService {
     // Statutory deductions, loan recovery, claim reimbursement (hr module)
     private readonly payrollExtras: PayrollExtrasService,
 
+    // Per-company HR settings (e.g. allowReopenPayslips)
+    private readonly hrContext: HrContext,
+
+    private readonly auditLogs: AuditLogService,
+
   ) { }
 
   // Exchange rates relative to 1 USD
@@ -90,12 +115,23 @@ export class FinanceService {
     AED: 3.67
   };
 
+  /** Currency code in upper case, or an error when there is no rate for it. */
+  private knownCurrency(code: any, fallback = 'INR'): string {
+    const c = String(code || fallback).trim().toUpperCase();
+    if (!this.rates[c]) {
+      throw new BadRequestException(`Currency ${c} is not supported. Use ${Object.keys(this.rates).join(', ')}.`);
+    }
+    return c;
+  }
+
   /**
-   * Converts an amount from source currency to target currency
+   * Converts an amount from source currency to target currency. Both must be
+   * known (see knownCurrency); an unknown one is no longer read as USD.
    */
   private convert(amount: number, from: string = 'USD', to: string = 'USD'): number {
-    const fromRate = this.rates[from.toUpperCase()] || 1;
-    const toRate = this.rates[to.toUpperCase()] || 1;
+    const fromRate = this.rates[String(from || 'INR').toUpperCase()];
+    const toRate = this.rates[String(to || 'INR').toUpperCase()];
+    if (!fromRate || !toRate) return NaN;
     // Convert to USD first, then to target
     const inUsd = amount / fromRate;
     return parseFloat((inUsd * toRate).toFixed(2));
@@ -231,8 +267,61 @@ export class FinanceService {
     }
   }
 
+  /** The company's working weekdays in lower case (default Monday to Saturday). */
+  private workingDayNames(workingDaysArr?: string[] | string): string[] {
+    let list: any = workingDaysArr;
+    if (typeof list === 'string') {
+      try { list = JSON.parse(list); } catch (e) {}
+    }
+    return Array.isArray(list) && list.length > 0
+      ? list.map((d: any) => String(d).toLowerCase())
+      : ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  }
+
   /**
-   * Calculates the exact number of active working days in a specific month based on company settings
+   * How much of a working day a date is: 1 (full), 0.5 (half-day Saturday or
+   * half holiday) or 0 (Sunday, a weekday the company does not work, a full
+   * holiday, an off Saturday).
+   */
+  private workingDayWeight(
+    isoDate: string,
+    workingDaysList: string[],
+    saturdayRule: string = 'second_saturday_half_day',
+    holidays: Array<{ date: string; type: 'full' | 'half' }> = [],
+  ): { weight: number; holiday: 'full' | 'half' | null; halfSaturday: boolean } {
+    const [y, m, day] = isoDate.split('-').map(Number);
+    const d = new Date(y, m - 1, day);
+    const weekday = d.getDay(); // 0 = Sun, 6 = Sat
+    const holiday = holidays.find((h) => h.date === isoDate);
+    if (holiday) return { weight: holiday.type === 'half' ? 0.5 : 0, holiday: holiday.type === 'half' ? 'half' : 'full', halfSaturday: false };
+    if (weekday === 0) return { weight: 0, holiday: null, halfSaturday: false };
+    if (weekday === 6) {
+      // A company that does not list Saturday never works Saturdays.
+      if (!workingDaysList.includes('saturday')) return { weight: 0, holiday: null, halfSaturday: false };
+      const occurrence = Math.ceil(day / 7);
+      let policy: 'working' | 'half_day' | 'off';
+      switch (saturdayRule) {
+        case 'all_off': policy = 'off'; break;
+        case 'all_half_day': policy = 'half_day'; break;
+        case 'all_working': policy = 'working'; break;
+        case 'second_saturday_off': policy = occurrence === 2 ? 'off' : 'working'; break;
+        case 'second_fourth_saturday_off': policy = (occurrence === 2 || occurrence === 4) ? 'off' : 'working'; break;
+        case 'second_fourth_saturday_half_day': policy = (occurrence === 2 || occurrence === 4) ? 'half_day' : 'working'; break;
+        case 'second_saturday_half_day':
+        default: policy = occurrence === 2 ? 'half_day' : 'working';
+      }
+      if (policy === 'working') return { weight: 1, holiday: null, halfSaturday: false };
+      if (policy === 'half_day') return { weight: 0.5, holiday: null, halfSaturday: true };
+      return { weight: 0, holiday: null, halfSaturday: false };
+    }
+    const dayName = d.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
+    return { weight: workingDaysList.includes(dayName) ? 1 : 0, holiday: null, halfSaturday: false };
+  }
+
+  /**
+   * Calculates the exact number of active working days in a specific month based on company settings.
+   * `workingDays` is the exact figure (25.5 stays 25.5) used for the per-day rate;
+   * `workingDaysSoFar` counts only days up to `uptoDay` (the month so far).
    */
   private getExactWorkingDaysInMonth(
     year: number,
@@ -240,76 +329,28 @@ export class FinanceService {
     workingDaysArr?: string[],
     saturdayRule: string = 'second_saturday_half_day',
     holidays: Array<{ date: string; type: 'full' | 'half' }> = [],
-  ): { workingDays: number; holidaysCount: number; halfDaysCount: number } {
-    const defaultWorkingDays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-    let workingDaysList: string[] = defaultWorkingDays;
-    if (typeof workingDaysArr === 'string') {
-      try { workingDaysArr = JSON.parse(workingDaysArr); } catch (e) {}
-    }
-    if (Array.isArray(workingDaysArr) && workingDaysArr.length > 0) {
-      workingDaysList = workingDaysArr.map((d: any) => String(d).toLowerCase());
-    }
-
-    const resolveSaturdayPolicy = (occurrence: number, rule: string): 'working' | 'half_day' | 'off' => {
-      switch (rule) {
-        case 'all_off': return 'off';
-        case 'all_half_day': return 'half_day';
-        case 'all_working': return 'working';
-        case 'second_saturday_half_day': return occurrence === 2 ? 'half_day' : 'working';
-        case 'second_saturday_off': return occurrence === 2 ? 'off' : 'working';
-        case 'second_fourth_saturday_off': return (occurrence === 2 || occurrence === 4) ? 'off' : 'working';
-        case 'second_fourth_saturday_half_day': return (occurrence === 2 || occurrence === 4) ? 'half_day' : 'working';
-        default: return occurrence === 2 ? 'half_day' : 'working';
-      }
-    };
-
+    uptoDay?: number,
+  ): { workingDays: number; workingDaysSoFar: number; holidaysCount: number; halfDaysCount: number } {
+    const workingDaysList = this.workingDayNames(workingDaysArr);
     const daysInMonth = new Date(year, month, 0).getDate();
+    const lastCounted = uptoDay ? Math.min(daysInMonth, Math.max(0, uptoDay)) : daysInMonth;
     let workingCount = 0;
+    let soFar = 0;
     let holidaysCount = 0;
     let halfDaysCount = 0;
 
     for (let i = 1; i <= daysInMonth; i++) {
-      const d = new Date(year, month - 1, i);
-      const weekday = d.getDay(); // 0 = Sun, 6 = Sat
       const isoDate = `${year}-${String(month).padStart(2, '0')}-${String(i).padStart(2, '0')}`;
-      const dayName = d.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
-
-      // Check Holiday
-      const holiday = holidays.find((h) => h.date === isoDate);
-      if (holiday) {
-        if (holiday.type === 'half') {
-          halfDaysCount++;
-          workingCount += 0.5;
-        } else {
-          holidaysCount++;
-        }
-        continue;
-      }
-
-      if (weekday === 6) { // Saturday
-        const occurrence = Math.ceil(i / 7);
-        const satPolicy = resolveSaturdayPolicy(occurrence, saturdayRule);
-        if (satPolicy === 'working') {
-          workingCount += 1;
-        } else if (satPolicy === 'half_day') {
-          halfDaysCount++;
-          workingCount += 0.5;
-        }
-        continue;
-      }
-
-      if (weekday === 0) { // Sunday
-        continue;
-      }
-
-      // Mon-Fri
-      if (workingDaysList.includes(dayName)) {
-        workingCount += 1;
-      }
+      const { weight, holiday, halfSaturday } = this.workingDayWeight(isoDate, workingDaysList, saturdayRule, holidays);
+      if (holiday === 'full') holidaysCount++;
+      if (holiday === 'half' || halfSaturday) halfDaysCount++;
+      workingCount += weight;
+      if (i <= lastCounted) soFar += weight;
     }
 
     return {
-      workingDays: Math.max(1, Math.round(workingCount)),
+      workingDays: Math.max(1, workingCount),
+      workingDaysSoFar: soFar,
       holidaysCount,
       halfDaysCount,
     };
@@ -327,9 +368,64 @@ export class FinanceService {
   }
 
   // Payroll
-  async createPayroll(data: Partial<Payroll>): Promise<Payroll> {
-    const payroll = await this.payrollRepository.save(this.payrollRepository.create(data));
-    return payroll;
+  /**
+   * A payslip typed in by hand. Only known fields are taken; the company comes
+   * from the employee (who must be in `companyId` unless a platform admin passes
+   * `null`); net is worked out here; it starts as a draft (or a manual hold);
+   * and a second payslip for the same employee and month is refused.
+   */
+  async createPayroll(data: any, companyId: string | null): Promise<Payroll> {
+    const employeeId = String(data?.employeeId || '');
+    const month = Number(data?.month);
+    const year = Number(data?.year);
+    if (!employeeId) throw new BadRequestException('employeeId is required');
+    if (!Number.isInteger(month) || month < 1 || month > 12) throw new BadRequestException('A valid month (1-12) is required');
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new BadRequestException('A valid year is required');
+
+    const employee = await this.employeeRepository.findOne({
+      where: [{ id: employeeId }, { userId: employeeId }],
+    });
+    if (!employee) throw new NotFoundException('Employee not found');
+    if (companyId !== null && (!companyId || employee.companyId !== companyId)) {
+      throw new ForbiddenException('This employee belongs to another company.');
+    }
+    await this.assertNoPayslipFor(employee.id, month, year);
+
+    const num = (v: any) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const basicSalary = num(data.basicSalary);
+    const allowances = num(data.allowances);
+    const deductions = num(data.deductions);
+    const overtime = num(data.overtime);
+    const netSalary = Math.max(0, basicSalary + allowances + overtime - deductions);
+    const onHold = data.status === 'hold';
+
+    const payroll = this.payrollRepository.create({
+      employeeId: employee.id,
+      companyId: employee.companyId,
+      month,
+      year,
+      basicSalary,
+      allowances,
+      deductions,
+      overtime,
+      netSalary,
+      notes: typeof data.notes === 'string' ? data.notes : undefined,
+      status: onHold ? 'hold' : 'draft',
+      holdType: onHold ? 'manual' : null,
+      heldAmount: onHold ? netSalary : 0,
+    });
+    return this.payrollRepository.save(payroll);
+  }
+
+  /** One payslip per employee per month. */
+  private async assertNoPayslipFor(employeeId: string, month: number, year: number) {
+    const existing = await this.payrollRepository.findOne({ where: { employeeId, month, year } });
+    if (existing) {
+      throw new BadRequestException('This employee already has a payslip for that month. Edit that one instead.');
+    }
   }
   //   async generatePayroll(data: Partial<Payroll>): Promise<Payroll> {
   //   return this.payrollRepository.save(this.payrollRepository.create(data));
@@ -421,13 +517,18 @@ export class FinanceService {
 
     // 7. Calculate yearly leaves taken for each employee in the target year
     const queryYear = year || new Date().getFullYear();
+    // Only the employees on this page (not every company's payslips).
+    const pageEmployeeIds = Array.from(new Set(uniquePayrolls.map((p) => p.employeeId).filter(Boolean)));
     try {
-      const yearlyLeaves = await this.payrollRepository.createQueryBuilder('p')
-        .select('p.employeeId', 'employeeId')
-        .addSelect('SUM(p.paidLeaves)', 'totalPaidLeaves')
-        .where('p.year = :year', { year: queryYear })
-        .groupBy('p.employeeId')
-        .getRawMany();
+      const yearlyLeaves = pageEmployeeIds.length
+        ? await this.payrollRepository.createQueryBuilder('p')
+            .select('p.employeeId', 'employeeId')
+            .addSelect('SUM(p.paidLeaves)', 'totalPaidLeaves')
+            .where('p.year = :year', { year: queryYear })
+            .andWhere('p.employeeId IN (:...ids)', { ids: pageEmployeeIds })
+            .groupBy('p.employeeId')
+            .getRawMany()
+        : [];
 
       const yearlyLeavesMap = new Map(
         yearlyLeaves.map(item => [item.employeeId, Number(item.totalPaidLeaves) || 0])
@@ -463,12 +564,65 @@ export class FinanceService {
     return sanitized;
   }
 
-  /** True if the given payroll belongs to the employee behind this user id. */
+  /**
+   * Company checks for payroll actions. A platform admin passes `null` and may
+   * act anywhere; everyone else only inside their own company.
+   */
+  async assertPayrollInCompany(payrollId: string, companyId: string | null): Promise<void> {
+    if (companyId === null) return;
+    const payroll = await this.payrollRepository.findOne({ where: { id: payrollId }, relations: ['employee'] });
+    if (!payroll) throw new NotFoundException('Payroll not found');
+    const owner = (payroll as any).companyId || payroll.employee?.companyId;
+    if (!companyId || owner !== companyId) throw new ForbiddenException('This payroll belongs to another company.');
+  }
+
+  async assertAttendanceInCompany(attendanceId: string, companyId: string | null): Promise<void> {
+    if (companyId === null) return;
+    const attendance = await this.attendanceRepository.findOne({ where: { id: attendanceId } });
+    if (!attendance) throw new NotFoundException('Attendance not found');
+    const employee = attendance.employeeId
+      ? await this.employeeRepository.findOne({ where: { id: attendance.employeeId } })
+      : null;
+    if (!companyId || employee?.companyId !== companyId) {
+      throw new ForbiddenException('This attendance belongs to another company.');
+    }
+  }
+
+  /** `employeeOrUserId` may be an employee id or that employee's login id, as the payroll list accepts both. */
+  async assertEmployeeInCompany(employeeOrUserId: string, companyId: string | null): Promise<void> {
+    if (companyId === null) return;
+    const employee = await this.employeeRepository.findOne({
+      where: [{ id: employeeOrUserId }, { userId: employeeOrUserId }],
+    });
+    if (!employee) throw new NotFoundException('Employee not found');
+    if (!companyId || employee.companyId !== companyId) {
+      throw new ForbiddenException('This employee belongs to another company.');
+    }
+  }
+
+  /** Employer name for payroll email titles (never another company's). */
+  private async companyLabel(companyId?: string | null): Promise<string> {
+    if (!companyId) return 'Payroll';
+    const company = await this.companyRepository.findOne({ where: { id: companyId }, select: ['id', 'name'] });
+    return company?.name || 'Payroll';
+  }
+
+  async assertExpenseInCompany(expenseId: string, companyId: string | null): Promise<void> {
+    if (companyId === null) return;
+    const expense = await this.expenseRepository.findOne({ where: { id: expenseId } });
+    if (!expense) throw new NotFoundException('Expense not found');
+    if (!companyId || expense.companyId !== companyId) {
+      throw new ForbiddenException('This entry belongs to another company.');
+    }
+  }
+
+  /** True if the given payroll belongs to the employee behind this user id and is final. */
   async isPayrollOwnedBy(payrollId: string, userId: string): Promise<boolean> {
-    const employee = await this.employeeRepository.findOne({ where: { userId } });
-    if (!employee) return false;
     const payroll = await this.payrollRepository.findOne({ where: { id: payrollId } });
-    return !!payroll && payroll.employeeId === employee.id;
+    // Employees see their payslip only once it is final (sent or paid), never a draft
+    if (!payroll || !['sent', 'paid'].includes(String(payroll.status || '').toLowerCase())) return false;
+    const employee = await this.employeeRepository.findOne({ where: { id: payroll.employeeId } });
+    return !!employee && employee.userId === userId;
   }
 
   async findEmployeeByUserId(userId: string) {
@@ -484,9 +638,9 @@ export class FinanceService {
       const emails = new Set<string>();
       const userIds = new Set<string>();
 
-      // 1. Mandatory corporate & admin alert emails (per user specification)
-      emails.add('pritamcodeservir@gmail.com');
-      emails.add('difmotech@gmail.com');
+      // 1. No fixed outside addresses: they received every company's salary
+      // data. A company that wants extra copies adds them to its own
+      // "payroll alert emails" setting (step 2).
 
       // 2. Custom Emails from company policy
       if (company && company.payrollAlertEmails) {
@@ -555,16 +709,16 @@ export class FinanceService {
         data.employeeId = employee.id;
       }
 
-      // If no currency provided, default to USD
-      if (!data.currency) {
-        data.currency = 'INR';
-      }
+      // No currency given: INR. An unknown one is refused (it has no rate).
+      data.currency = this.knownCurrency(data.currency);
 
       if (data.amount !== undefined) {
         data.amount = parseFloat(Number(data.amount).toFixed(2));
       }
 
-      const newExpense = this.expenseRepository.create(data);
+      // Never taken from the body: the row id, relations and payroll links
+      const { id: _id, company: _c, employee: _e, reimbursedPayrollId: _r, createdAt: _ca, updatedAt: _ua, ...clean } = data as any;
+      const newExpense = this.expenseRepository.create(clean as Partial<Expense>);
       const saved = await this.expenseRepository.save(newExpense);
 
       if (saved.projectId) {
@@ -607,7 +761,33 @@ export class FinanceService {
   }
 
 
+  /**
+   * One payroll run at a time per company and month: two runs together would
+   * both add the month's loan instalments. A Postgres session lock is held on
+   * its own connection while the run works (freed if the server stops).
+   */
   async generateMonthlyPayroll(month: number, year: number, companyId: string, employeeId?: string) {
+    const ds = this.payrollRepository.manager.connection;
+    if (ds.options.type !== 'postgres') return this.runMonthlyPayroll(month, year, companyId, employeeId);
+    const qr = ds.createQueryRunner();
+    await qr.connect();
+    const key = `payroll-run:${companyId}:${year}-${month}`;
+    try {
+      const [row] = await qr.query('SELECT pg_try_advisory_lock(hashtext($1)) AS ok', [key]);
+      if (!row?.ok) {
+        throw new ConflictException('Payroll for this month is already being generated. Try again in a minute.');
+      }
+      try {
+        return await this.runMonthlyPayroll(month, year, companyId, employeeId);
+      } finally {
+        await qr.query('SELECT pg_advisory_unlock(hashtext($1))', [key]).catch(() => undefined);
+      }
+    } finally {
+      await qr.release();
+    }
+  }
+
+  private async runMonthlyPayroll(month: number, year: number, companyId: string, employeeId?: string) {
     // Active employees, plus people who left through the exit process: their
     // final month is still payable up to the last working day.
     const whereClause: any = {
@@ -627,6 +807,16 @@ export class FinanceService {
     const daysInMonth = new Date(year, month, 0).getDate();
     const firstDayOfMonthStr = `${year}-${String(month).padStart(2, '0')}-01`;
     const lastDayOfMonthStr = `${year}-${String(month).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
+
+    // A month that has not started can't be paid. In the current month only
+    // the days so far count as absent when nobody checked in (the rest of the
+    // month is not "missing" yet).
+    const todayStr = todayIst();
+    if (firstDayOfMonthStr > todayStr) {
+      throw new BadRequestException(`Payroll for ${month}/${year} can't be made before the month starts.`);
+    }
+    const isCurrentMonth = lastDayOfMonthStr >= todayStr;
+    const uptoDay = isCurrentMonth ? Number(todayStr.slice(8, 10)) : undefined;
 
     const exitByEmployee = await this.decidedExitsByEmployee(rawEmployees.map((e) => e.id));
 
@@ -652,16 +842,43 @@ export class FinanceService {
     let totalDeduction = 0;
     let payrolls: any[] = [];
 
-    // Bulk prefetch (2 queries) instead of 2 queries per employee. Month/year
-    // filtering of attendance stays in JS below — identical results to before.
+    // Bulk prefetch, this month only: attendance dated in the month and leaves
+    // that overlap it. (The JS month check below stays as a safety net.)
     const employeeIds = employees.map((e) => e.id);
-    const [existingPayrolls, allAttendance, allLeaves] = employeeIds.length
+    const [existingPayrolls, allAttendance, allLeaves, leaveTypes] = employeeIds.length
       ? await Promise.all([
           this.payrollRepository.find({ where: { employeeId: In(employeeIds), month, year } }),
-          this.attendanceRepository.find({ where: { employeeId: In(employeeIds) } }),
-          this.leaveRepository.find({ where: { employeeId: In(employeeIds) } }),
+          this.attendanceRepository.find({
+            where: { employeeId: In(employeeIds), date: Between(firstDayOfMonthStr, lastDayOfMonthStr) as any },
+          }),
+          this.leaveRepository.find({
+            where: {
+              employeeId: In(employeeIds),
+              startDate: LessThanOrEqual(lastDayOfMonthStr),
+              endDate: MoreThanOrEqual(firstDayOfMonthStr),
+            },
+          }),
+          this.leaveRepository.manager.getRepository(LeaveType).find({ where: [{ companyId }, { companyId: IsNull() }] as any }),
         ])
-      : [[], [], []];
+      : [[], [], [], []];
+    // Leave types decide whether approved leave is paid. Old leaves without a
+    // type id are matched by their type name or code ("sick", "earned" ...).
+    const leaveTypeById = new Map(leaveTypes.map((t) => [t.id, t]));
+    const leaveTypeByName = new Map<string, LeaveType>();
+    // Shared types first, so the company's own types win on the same name
+    const typesInOrder = [...leaveTypes].sort((a, b) => Number(Boolean(a.companyId)) - Number(Boolean(b.companyId)));
+    for (const t of typesInOrder) {
+      if (t.code) leaveTypeByName.set(String(t.code).trim().toLowerCase(), t);
+      if (t.name) leaveTypeByName.set(String(t.name).trim().toLowerCase(), t);
+    }
+    /** true = paid type, false = unpaid / LOP type, null = unknown (old rule: uses the free CL). */
+    const isPaidLeave = (lv: Leave): boolean | null => {
+      const t = (lv.leaveTypeId && leaveTypeById.get(lv.leaveTypeId)) || leaveTypeByName.get(String(lv.type || '').trim().toLowerCase());
+      if (t) return t.paid !== false;
+      const name = String(lv.type || '').trim().toLowerCase();
+      if (['unpaid', 'lop', 'lwp', 'loss of pay', 'leave without pay'].includes(name)) return false;
+      return null;
+    };
     const payrollByEmployee = new Map(existingPayrolls.map((p) => [p.employeeId, p]));
     // Draft payslips about to be recalculated give back their loan recoveries
     // and claim links first, so the month's figures below start clean.
@@ -687,6 +904,7 @@ export class FinanceService {
       const existing = payrollByEmployee.get(emp.id);
       let preservedStatus: string = 'draft';
       let preservedNotes: string | undefined = undefined;
+      let preservedReopen: Pick<Payroll, 'reopenedAt' | 'reopenedBy' | 'reopenReason' | 'reopenedFromStatus'> | null = null;
       let preservedHold: Pick<Payroll, 'holdType' | 'heldAmount' | 'holdReleaseDate'> | null = null;
       if (existing) {
         if (!employeeId && (existing.status === 'sent' || existing.status === 'paid' || existing.status === 'hold')) {
@@ -696,6 +914,14 @@ export class FinanceService {
         } else {
           preservedStatus = existing.status;
           preservedNotes = existing.notes || undefined;
+          if (existing.reopenedAt) {
+            preservedReopen = {
+              reopenedAt: existing.reopenedAt,
+              reopenedBy: existing.reopenedBy,
+              reopenReason: existing.reopenReason,
+              reopenedFromStatus: existing.reopenedFromStatus,
+            };
+          }
           if (existing.status === 'hold' && !AUTO_HOLD_TYPES.includes(existing.holdType as string)) {
             // A hold an admin placed survives recalculation
             preservedHold = {
@@ -742,7 +968,6 @@ export class FinanceService {
         }
 
         const attDateStr = toDateString(att.date);
-        const todayStr = new Date().toLocaleDateString('en-CA');
         // If employee punched in on a past day but never punched out, penalize as a Half Day UNLESS waived by admin
         const isMissingCheckout = Boolean(att.checkInTime && !att.checkOutTime && attDateStr < todayStr && !att.lateDeductionWaived);
 
@@ -789,11 +1014,13 @@ export class FinanceService {
       const workingDaysArr = emp.company?.workingDays;
       const saturdayRule = emp.company?.saturdayRule || 'second_saturday_half_day';
       const holidaysList: Array<{ date: string; type: 'full' | 'half' }> = Array.isArray(emp.company?.holidays) ? emp.company.holidays : [];
-      const { workingDays: exactWorkingDaysInMonth, holidaysCount, halfDaysCount } =
-        this.getExactWorkingDaysInMonth(year, month, workingDaysArr, saturdayRule, holidaysList);
+      const { workingDays: exactWorkingDaysInMonth, workingDaysSoFar, holidaysCount, halfDaysCount } =
+        this.getExactWorkingDaysInMonth(year, month, workingDaysArr, saturdayRule, holidaysList, uptoDay);
+      const workingDayNames = this.workingDayNames(workingDaysArr);
 
-      // Calculate missing working days (unattended/unlogged days) as absent days
-      const missingDays = Math.max(0, exactWorkingDaysInMonth - (presentDays + halfDays + leaveDays + absentDays));
+      // Calculate missing working days (unattended/unlogged days) as absent days.
+      // Current month: only the working days up to today.
+      const missingDays = Math.max(0, Math.floor(workingDaysSoFar) - (presentDays + halfDays + leaveDays + absentDays));
       absentDays += missingDays;
 
       const perDay = exactWorkingDaysInMonth > 0 ? (basicSalary / exactWorkingDaysInMonth) : 0;
@@ -809,7 +1036,9 @@ export class FinanceService {
         if (!rLv.startDate || !rLv.endDate) continue;
         const startStr = toDateString(rLv.startDate);
         const endStr = toDateString(rLv.endDate);
-        const deductPerDay = Number(rLv.deductDays) || 2; // Default to 2 days deduction penalty for unapproved absence
+        // Default 2 days' pay per day of unapproved absence; a deliberate 0 stays 0
+        const setDays = rLv.deductDays === null || rLv.deductDays === undefined || (rLv.deductDays as any) === '' ? NaN : Number(rLv.deductDays);
+        const deductPerDay = Number.isFinite(setDays) && setDays >= 0 ? setDays : 2;
 
         const cur = new Date(`${startStr}T00:00:00`);
         const end = new Date(`${endStr}T00:00:00`);
@@ -817,7 +1046,9 @@ export class FinanceService {
         while (cur <= end) {
           const dateStr = toDateString(cur);
           const [dY, dM] = dateStr.split('-').map(Number);
-          if (dM === month && dY === year) {
+          // Sundays, holidays and off days inside the leave dates carry no penalty
+          const worksThatDay = this.workingDayWeight(dateStr, workingDayNames, saturdayRule, holidaysList).weight > 0;
+          if (dM === month && dY === year && worksThatDay) {
             const dayAtt = attendance.find((a) => toDateString(a.date) === dateStr);
             const isAttended = dayAtt && ['present', 'late', 'early_checkin', 'early_departure', 'wfh'].includes(dayAtt.status);
             if (!isAttended) {
@@ -831,15 +1062,31 @@ export class FinanceService {
         }
       }
 
+      // Approved leave of a paid type (sick, earned ...) is paid, not loss of
+      // pay. Counted on the days the leave put in attendance as "leave".
+      let paidLeaveDays = 0;
+      const approvedLeaves = empLeaves.filter((lv) => (lv.status || '').toUpperCase() === 'APPROVED' && isPaidLeave(lv) === true);
+      if (approvedLeaves.length) {
+        for (const att of attendance) {
+          if (att.status !== 'leave') continue;
+          const dateStr = toDateString(att.date);
+          if (!dateStr.startsWith(`${year}-${String(month).padStart(2, '0')}`)) continue;
+          if (rejectedAbsentDates.has(dateStr)) continue;
+          const lv = approvedLeaves.find((l) => toDateString(l.startDate) <= dateStr && toDateString(l.endDate) >= dateStr);
+          if (lv) paidLeaveDays += lv.halfDay ? 0.5 : 1;
+        }
+      }
+
       // Use company-configured half-day pay percent if available, else default to 50%
       const halfPercent = Number(emp.company?.halfDayPayPercent) || defaultHalfPercent;
       const casualLeavesPerYear = Number(emp.company?.casualLeavesPerYear) || 12;
       const freeLeaves = (presentDays === 0 && halfDays === 0) ? 0 : (casualLeavesPerYear / 12);
 
       // Leaves deduction logic:
-      // Rejected absent days carry the 2-day penalty and cannot consume Free CL
+      // Rejected absent days carry the 2-day penalty and cannot consume Free CL.
+      // Paid leave days are paid in full and do not use the free CL either.
       const totalMissedDays = leaveDays + absentDays;
-      const normalMissedDays = Math.max(0, totalMissedDays - rejectedAbsentDates.size);
+      const normalMissedDays = Math.max(0, totalMissedDays - rejectedAbsentDates.size - paidLeaveDays);
       const unpaidNormalMissedDays = Math.max(0, normalMissedDays - freeLeaves);
       const normalLeaveDeduction = Number(unpaidNormalMissedDays * perDay) || 0;
       const rejectedLeaveDeductionAmount = Number(rejectedLeaveDeductionDays * perDay) || 0;
@@ -879,7 +1126,12 @@ export class FinanceService {
 
       // PF / ESI / PT / TDS on what was earned, loan instalments, claim refunds
       const earnedRatio = basicSalary > 0 ? baseAfterDeduction / basicSalary : 0;
-      const extras = this.payrollExtras.computeExtras(hrMonth, emp, { gross: basicSalary, earnedRatio });
+      const extras = this.payrollExtras.computeExtras(hrMonth, emp, {
+        gross: basicSalary,
+        earnedRatio,
+        allowance: allowanceAmount,
+        overtime: overtimePay,
+      });
       const grossPay = Number(baseAfterDeduction + overtimePay + allowanceAmount) || 0;
       const netSalary = Math.max(0, grossPay - extras.totalDeductions + extras.reimbursement);
 
@@ -914,11 +1166,11 @@ export class FinanceService {
         netSalary: Math.round(netSalary),
         month,
         year,
-        totalWorkingDays: exactWorkingDaysInMonth,
+        totalWorkingDays: Math.round(exactWorkingDaysInMonth), // shown rounded; the rate above uses the exact figure
         workDays: presentDays + halfDays,
         holidaysCount,
         halfDaysCount,
-        paidLeaves: Math.min(normalMissedDays, freeLeaves),
+        paidLeaves: paidLeaveDays + Math.min(normalMissedDays, freeLeaves),
         unpaidLeaves: unpaidMissedDays,
         workingHoursPerDay: Math.round(defaultWorkingHours),
         overtimeRate: Math.round(dynamicOvertimeRate),
@@ -926,6 +1178,7 @@ export class FinanceService {
         halfDayPercent: Math.round(halfPercent),
         status: preservedStatus || 'draft',
         notes: preservedNotes || undefined,
+        ...(preservedReopen || {}),
       });
 
       const roundedNet = Math.round(netSalary);
@@ -996,7 +1249,7 @@ export class FinanceService {
   async finalizeAndSendPayroll(payrollId: string, payslipHtml: string, emailBodyHtml: string) {
     const payroll = await this.payrollRepository.findOne({
       where: { id: payrollId },
-      relations: ['employee', 'employee.user'],
+      relations: ['employee', 'employee.user', 'employee.company'],
     });
 
     if (!payroll) throw new NotFoundException('Payroll not found');
@@ -1005,15 +1258,20 @@ export class FinanceService {
     if (payroll.status === 'hold') {
       throw new BadRequestException('This salary is ON HOLD. Release the hold before sending the payslip.');
     }
+    const companyLabel = await this.companyLabel(payroll.companyId);
+    if (payroll.status === 'paid') {
+      throw new BadRequestException('This salary is already PAID. Use "Send email" to send a copy of the payslip.');
+    }
 
     // Ensure all placeholders ([Employee Name], [Payslip ID], [Month Year], etc.) are dynamically interpolated
     payslipHtml = this.interpolatePayrollHtml(payslipHtml, payroll);
     emailBodyHtml = this.interpolatePayrollHtml(emailBodyHtml, payroll);
 
-    // Save custom HTML templates and sync parsed numeric values to database columns
+    // The HTML is for display only. Money always comes from the payroll record
+    // (change it with "Edit"), so the amount boxes are reset to the record.
+    payslipHtml = this.applyRecordAmountsToHtml(payslipHtml, payroll);
     payroll.customPayslipHtml = payslipHtml;
     payroll.customEmailBodyHtml = emailBodyHtml;
-    this.syncPayrollValuesFromHtml(payroll, payslipHtml);
 
     // Save early to ensure PDFKit fallback reads the updated numeric values if Puppeteer fails
     await this.payrollRepository.save(payroll);
@@ -1040,7 +1298,15 @@ export class FinanceService {
       });
 
       const page = await browser.newPage();
-      await page.setContent(payslipHtml, { waitUntil: 'networkidle0' });
+      // The payslip HTML is typed by an admin: let it load only public https
+      // images, fonts and styles, so it can't make the server call internal
+      // addresses (cloud metadata, localhost, the private network).
+      await page.setRequestInterception(true);
+      page.on('request', (req) => {
+        if (isSafePdfAsset(req.url(), req.resourceType())) req.continue();
+        else req.abort();
+      });
+      await page.setContent(payslipHtml, { waitUntil: 'networkidle0', timeout: 20000 });
       pdfBuffer = await page.pdf({
         format: 'A4',
         printBackground: true,
@@ -1059,8 +1325,10 @@ export class FinanceService {
     try {
       const admins = await this.userRepository.createQueryBuilder('user')
         .leftJoinAndSelect('user.roles', 'role')
+        .leftJoin('role.company', 'roleCompany')
         .where('user.companyId = :companyId', { companyId: payroll.companyId })
-        .andWhere('LOWER(role.name) IN (:...roleNames)', { roleNames: ['admin', 'super admin', 'superadmin'] })
+        // Admin by name, or a role of this company with the "Admin role" tick.
+        .andWhere('(LOWER(role.name) IN (:...roleNames) OR (role.isAdmin = true AND roleCompany.id = :companyId))', { roleNames: ['admin', 'super admin', 'superadmin'] })
         .getMany();
 
       admins.forEach(admin => {
@@ -1104,7 +1372,7 @@ export class FinanceService {
 
     if (user && user.email) {
       const notifResult = await this.notificationsService.send({
-        title: 'Difmo Pvt Ltd: Salary Slip Generated',
+        title: `${companyLabel}: Salary Slip Generated`,
         message: 'Please find attached your salary slip.',
         type: 'both',
         recipientFilter: 'employees',
@@ -1140,10 +1408,11 @@ export class FinanceService {
     const extraIds = recipientUserIds.filter(id => id !== emp.userId);
     if (extraIds.length > 0 || uniqueAdditionalEmails.length > 0) {
       await this.notificationsService.send({
-        title: `Difmo Pvt Ltd: Salary Slip for ${empName}`,
+        title: `${companyLabel}: Salary Slip for ${empName}`,
         message: `The salary slip for ${empName} (${payroll.month}/${payroll.year}) has been generated. Please find it attached.`,
         type: 'both',
-        recipientFilter: 'employees',
+        // 'custom': only these ids and addresses, never the whole company.
+        recipientFilter: 'custom',
         recipientIds: extraIds,
         recipientEmails: uniqueAdditionalEmails,
         companyId: payroll.companyId,
@@ -1212,13 +1481,17 @@ export class FinanceService {
 
     console.log(`[FinanceService] Generating single payroll for employee ${attendance.employeeId}. Basic Salary: ${basicSalary}`);
 
+    const month = new Date().getMonth() + 1;
+    const year = new Date().getFullYear();
+    await this.assertNoPayslipFor(attendance.employeeId, month, year);
+
     return this.payrollRepository.save({
       employeeId: attendance.employeeId,
       companyId: companyId,
       basicSalary: basicSalary,
       netSalary: basicSalary, // Simplified for single generation
-      month: new Date().getMonth() + 1,
-      year: new Date().getFullYear(),
+      month,
+      year,
       status: 'unpaid'
     });
   }
@@ -1226,7 +1499,7 @@ export class FinanceService {
   async generatePayrollSlip(payrollId: string): Promise<Buffer> {
     const payroll = await this.payrollRepository.findOne({
       where: { id: payrollId },
-      relations: ['employee', 'employee.user', 'employee.department', 'employee.designation'],
+      relations: ['employee', 'employee.user', 'employee.company', 'employee.department', 'employee.designation'],
     });
 
     if (!payroll) throw new Error('Payroll not found');
@@ -1283,38 +1556,45 @@ export class FinanceService {
     const leavesTaken = extractVal('leavesTaken', '0');
     const actualDaysWorked = extractVal('actualDaysWorked', '0');
     const availableCL = extractVal('availableCL', '-');
-    const grossSalary = extractVal('grossSalary', dbBasicSalary);
-    const allowances = extractVal('allowances', dbAllowances);
-    const overtime = extractVal('overtime', '0');
-    const deductions = extractVal('deductions', dbDeductions);
-    const netPayable = extractVal('netPayable', dbNetSalary);
-
-    const lwp = extractVal('lwp', '0');
+    // Money always from the payroll record, never from the edited HTML
     const money = (n: any) => (Number(n) ? String(Math.round(Number(n))) : '-');
-    const pf = extractVal('pf', money(payroll.pfEmployee));
-    const profTax = extractVal('profTax', money(payroll.professionalTax));
+    const grossSalary = Math.round(dbBasicSalary);
+    const allowances = Math.round(dbAllowances);
+    const overtime = Math.round(Number(payroll.overtime || 0));
+    const deductions = Math.round(dbDeductions);
+    const netPayable = Math.round(dbNetSalary);
+
+    const lwp = Math.round(Number(payroll.leaveDeduction || 0));
+    const pf = money(payroll.pfEmployee);
+    const profTax = money(payroll.professionalTax);
     const remark = extractVal('remark', '-');
 
     // Layout
     let currentY = 40;
 
-    try {
-      const logoUrl = 'https://res.cloudinary.com/dxju8ikk4/image/upload/v1781672256/hgbll6bcqc7b8a8hppbi.png';
-      const logoResponse = await axios.get(logoUrl, { responseType: 'arraybuffer' });
-      doc.image(logoResponse.data, 40, currentY, { height: 60 });
-    } catch (e) {
-      console.error('Failed to load logo for PDF:', e.message);
+    // The payslip carries the employer's own name, logo and contact details
+    const company = payroll.companyId
+      ? await this.companyRepository.findOne({ where: { id: payroll.companyId } })
+      : null;
+    const isWebImage = (url?: string | null) => typeof url === 'string' && /^https:\/\//i.test(url);
+
+    if (isWebImage(company?.logo)) {
+      try {
+        const logoResponse = await axios.get(company!.logo, { responseType: 'arraybuffer', timeout: 10000 });
+        doc.image(logoResponse.data, 40, currentY, { height: 60 });
+      } catch (e) {
+        console.error('Failed to load logo for PDF:', e.message);
+      }
     }
 
-    doc.fillColor('#000').fontSize(11).font('Helvetica-Bold')
-      .text('CIN:U62091UP2025PTC222420', 300, currentY + 10, { width: 255, align: 'right' });
-    doc.font('Helvetica-Bold').text('Email: info@difmo.com', 300, currentY + 25, { width: 255, align: 'right' });
-    doc.font('Helvetica-Bold').text('Phone: +91 9519202509', 300, currentY + 40, { width: 255, align: 'right' });
+    doc.fillColor('#000').fontSize(11).font('Helvetica-Bold');
+    if (company?.email) doc.text(`Email: ${company.email}`, 300, currentY + 10, { width: 255, align: 'right' });
+    if (company?.phone) doc.text(`Phone: ${company.phone}`, 300, currentY + 25, { width: 255, align: 'right' });
 
     currentY += 80;
 
     doc.fillColor('#1155cc').fontSize(16).font('Helvetica-Bold')
-      .text('DIFMO PRIVATE LIMITED', 40, currentY, { align: 'center', width: 515 });
+      .text(String(company?.name || '').toUpperCase(), 40, currentY, { align: 'center', width: 515 });
 
     currentY += 30;
 
@@ -1422,12 +1702,13 @@ export class FinanceService {
 
     // Signature Row
     doc.rect(leftX, currentY, rightX - leftX, 70).stroke();
-    try {
-      const signUrl = 'https://res.cloudinary.com/dxju8ikk4/image/upload/v1781672045/au2u7m48f06cwqliflvw.png';
-      const signResponse = await axios.get(signUrl, { responseType: 'arraybuffer' });
-      doc.image(signResponse.data, rightX - 160, currentY + 10, { height: 50 });
-    } catch (e) {
-      console.error('Failed to load sign for PDF:', e.message);
+    if (isWebImage(company?.payslipSignature)) {
+      try {
+        const signResponse = await axios.get(company!.payslipSignature, { responseType: 'arraybuffer', timeout: 10000 });
+        doc.image(signResponse.data, rightX - 160, currentY + 10, { height: 50 });
+      } catch (e) {
+        console.error('Failed to load sign for PDF:', e.message);
+      }
     }
     currentY += 70;
 
@@ -1444,7 +1725,8 @@ export class FinanceService {
   }
 
 
-  async markPayrollPaid(payrollId: string) {
+  /** `releasedHold`: an admin is paying out a full hold now (HR already reviewed it). */
+  async markPayrollPaid(payrollId: string, opts: { releasedHold?: boolean } = {}) {
     const payroll = await this.payrollRepository.findOne({
       where: { id: payrollId },
       relations: ['employee']
@@ -1453,6 +1735,21 @@ export class FinanceService {
     if (!payroll) throw new NotFoundException('Payroll not found');
     if (payroll.status === 'hold') {
       throw new BadRequestException('This salary is ON HOLD. Release the hold before marking it paid.');
+    }
+    if (payroll.status === 'paid') {
+      throw new BadRequestException('This payslip is already marked paid.');
+    }
+    // Same rule as the bank file: a sent payslip, or (when the company allows
+    // it) a draft that finance approved. Other drafts must be reviewed first.
+    if (payroll.status !== 'sent' && !opts.releasedHold) {
+      const settings = payroll.companyId ? await this.hrContext.settings(payroll.companyId) : null;
+      const approvedDraft =
+        payroll.status === 'draft' &&
+        !!settings?.bankFileIncludeApprovedDrafts &&
+        String(payroll.financeStatus || '').toLowerCase() === 'approved';
+      if (!approvedDraft) {
+        throw new BadRequestException('Send the payslip to the employee before marking it paid.');
+      }
     }
 
     payroll.status = 'paid';
@@ -1468,7 +1765,7 @@ export class FinanceService {
         const netSal = Math.max(0, this.parseSalary(payroll.netSalary) - stillHeld);
         console.log(`[FinanceService] Notifying employee ${emp.id} of payroll payment. Amount: ${netSal}`);
         this.notificationsService.send({
-          title: 'Difmo Pvt Ltd: Salary Disbursed',
+          title: `${await this.companyLabel(payroll.companyId)}: Salary Disbursed`,
           message: `Your salary for ${payroll.month}/${payroll.year} has been marked as PAID. Amount: ₹${netSal.toFixed(2)}.`,
           type: 'both',
           recipientFilter: 'employees',
@@ -1547,15 +1844,21 @@ export class FinanceService {
 
     const expenses = await qb.getMany();
 
+    const target = this.knownCurrency(targetCurrency);
     return expenses.map(e => {
       const amount = Number(e.amount);
+      const converted = this.convert(amount, e.currency, target);
+      // An entry in a currency with no rate keeps its own amount and currency
+      if (Number.isNaN(converted)) {
+        return { ...e, originalAmount: amount, originalCurrency: e.currency, amount, currency: e.currency, unconverted: true };
+      }
       return {
         ...e,
         originalAmount: amount,
         originalCurrency: e.currency,
-        // Converts from whatever was saved (e.g., USD) into INR
-        amount: this.convert(amount, e.currency, targetCurrency),
-        currency: targetCurrency.toUpperCase()
+        // Converts from whatever was saved (e.g., USD) into the target currency
+        amount: converted,
+        currency: target
       };
     });
   }
@@ -1569,8 +1872,20 @@ export class FinanceService {
     if (updateData.amount !== undefined) {
       updateData.amount = parseFloat(Number(updateData.amount).toFixed(2));
     }
+    if (updateData.currency !== undefined) {
+      updateData.currency = this.knownCurrency(updateData.currency);
+    }
 
-    Object.assign(expense, updateData);
+    // Only these fields may change; the company, employee and payroll links stay.
+    const EDITABLE: (keyof Expense)[] = [
+      'title', 'description', 'amount', 'category', 'type', 'currency', 'date',
+      'status', 'projectId', 'attachmentUrl', 'reviewNote',
+    ];
+    const changes: Partial<Expense> = {};
+    for (const key of EDITABLE) {
+      if ((updateData as any)[key] !== undefined) (changes as any)[key] = (updateData as any)[key];
+    }
+    Object.assign(expense, changes);
     const saved = await this.expenseRepository.save(expense);
 
     if (saved.projectId) {
@@ -1615,10 +1930,32 @@ export class FinanceService {
     const expense = await this.expenseRepository.findOne({ where: { id } });
     if (!expense) throw new NotFoundException('Expense not found');
     const projectId = expense.projectId;
+    const snapshot = { ...expense };
     await this.expenseRepository.remove(expense);
     if (projectId) {
       await this.syncProjectPayment(projectId);
     }
+    // Same alert as create and update
+    const isCredit = snapshot.type === 'credit' || snapshot.type === 'income';
+    this.notifyFinanceActivity(
+      snapshot.companyId,
+      `Financial Transaction Deleted: ${snapshot.title} [${snapshot.currency} ${snapshot.amount}]`,
+      `Financial transaction "${snapshot.title}" (${isCredit ? 'credit (inward)' : 'debit (outward)'}, ${snapshot.currency} ${snapshot.amount}) has been deleted.`,
+      'both',
+      {
+        id: snapshot.id,
+        action: 'deleted',
+        entryType: 'Expense',
+        title: snapshot.title,
+        amount: snapshot.amount,
+        currency: snapshot.currency,
+        financeType: snapshot.type,
+        category: snapshot.category,
+        status: snapshot.status,
+        date: snapshot.date,
+        description: snapshot.description,
+      },
+    );
     return { message: 'Expense deleted successfully' };
   }
 
@@ -1631,42 +1968,56 @@ export class FinanceService {
     startDate?: string,
     endDate?: string,
   ) {
-    const where: any = { companyId };
+    targetCurrency = this.knownCurrency(targetCurrency);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const isDay = (v?: string) => !!v && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
-    const [expensesRaw, payrollsRaw] = await Promise.all([
-      this.expenseRepository.find({ where }),
-      this.payrollRepository.find({ where: { ...where, status: In(['paid', 'sent']) } }),
-    ]);
+    // Filtered in SQL: only the period asked for is loaded.
+    const eq = this.expenseRepository.createQueryBuilder('e').where('e.companyId = :companyId', { companyId });
+    const pq = this.payrollRepository
+      .createQueryBuilder('p')
+      .where('p.companyId = :companyId', { companyId })
+      .andWhere('p.status IN (:...st)', { st: ['paid', 'sent'] });
 
-    let expenses = expensesRaw;
-    let payrolls = payrollsRaw;
-
-    if (startDate || endDate) {
-      const startTs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : -Infinity;
-      const endTs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : Infinity;
-      expenses = expenses.filter(e => {
-        const ts = new Date(e.date).getTime();
-        return ts >= startTs && ts <= endTs;
-      });
-      payrolls = payrolls.filter(p => {
-        const pStart = new Date(Number(p.year), Number(p.month) - 1, 1).getTime();
-        const pEnd = new Date(Number(p.year), Number(p.month), 0, 23, 59, 59, 999).getTime();
-        return pEnd >= startTs && pStart <= endTs;
-      });
+    if (isDay(startDate) || isDay(endDate)) {
+      if (isDay(startDate)) {
+        eq.andWhere('e.date >= :startDate', { startDate });
+        const [y, m] = startDate!.split('-').map(Number);
+        pq.andWhere('(p.year * 100 + p.month) >= :fromYm', { fromYm: y * 100 + m });
+      }
+      if (isDay(endDate)) {
+        eq.andWhere('e.date <= :endDate', { endDate });
+        const [y, m] = endDate!.split('-').map(Number);
+        pq.andWhere('(p.year * 100 + p.month) <= :toYm', { toYm: y * 100 + m });
+      }
     } else if (month || year) {
-      expenses = expenses.filter(e => {
-        const d = new Date(e.date);
-        const mMatch = month ? (d.getMonth() + 1) === Number(month) : true;
-        const yMatch = year ? d.getFullYear() === Number(year) : true;
-        return mMatch && yMatch;
-      });
-
-      payrolls = payrolls.filter(p => {
-        const mMatch = month ? Number(p.month) === Number(month) : true;
-        const yMatch = year ? Number(p.year) === Number(year) : true;
-        return mMatch && yMatch;
-      });
+      const m = Number(month) || 0;
+      const y = Number(year) || 0;
+      if (y && m) {
+        const last = new Date(y, m, 0).getDate();
+        eq.andWhere('e.date BETWEEN :from AND :to', { from: `${y}-${pad(m)}-01`, to: `${y}-${pad(m)}-${pad(last)}` });
+      } else if (y) {
+        eq.andWhere('e.date BETWEEN :from AND :to', { from: `${y}-01-01`, to: `${y}-12-31` });
+      } else if (m) {
+        eq.andWhere('EXTRACT(MONTH FROM e.date) = :m', { m });
+      }
+      if (m) pq.andWhere('p.month = :pm', { pm: m });
+      if (y) pq.andWhere('p.year = :py', { py: y });
     }
+
+    // Expense claims paid back through a payslip are already inside that
+    // payslip's net salary: counting them again would double the money out.
+    eq.andWhere('NOT (COALESCE(e.isClaim, false) = true AND e.reimbursedPayrollId IS NOT NULL)');
+
+    const [expensesAll, payrolls] = await Promise.all([eq.getMany(), pq.getMany()]);
+    // One rule for the website and the app: an entry counts once it is done
+    // (approved or paid); pending and rejected ones are only counted.
+    const settled = (e: Expense) => ['approved', 'paid'].includes(String(e.status || '').toLowerCase());
+    const pendingCount = expensesAll.filter((e) => !settled(e) && String(e.status || '').toLowerCase() !== 'rejected').length;
+    // Entries in a currency with no rate are left out (and counted) instead of guessed.
+    const known = expensesAll.filter((e) => !!this.rates[String(e.currency || 'INR').toUpperCase()]);
+    const skippedUnknownCurrency = expensesAll.length - known.length;
+    const expenses = known.filter(settled);
 
     // Normalized totals (all converted to targetCurrency)
     const totalDebit = expenses
@@ -1696,6 +2047,8 @@ export class FinanceService {
       netBalance: totalCredit - totalOutgoing,
       expenseCount: expenses.length,
       payrollCount: payrolls.length,
+      skippedUnknownCurrency,
+      pendingCount,
       currency: targetCurrency.toUpperCase()
     };
   }
@@ -1754,7 +2107,7 @@ export class FinanceService {
     await this.payrollRepository.save(payroll);
 
     // markPayrollPaid sets 'paid' and tells the employee the amount
-    if (wasFullHold && target === 'paid') return this.markPayrollPaid(id);
+    if (wasFullHold && target === 'paid') return this.markPayrollPaid(id, { releasedHold: true });
 
     // Part hold paid out separately: tell the employee
     if (!wasFullHold && payroll.employee?.userId) {
@@ -1858,7 +2211,32 @@ export class FinanceService {
     const payroll = await this.payrollRepository.findOne({ where: { id }, relations: ['employee', 'employee.user'] });
     if (!payroll) throw new NotFoundException('Payroll not found');
 
-    if (data.basicSalary !== undefined || data.allowances !== undefined || data.deductions !== undefined) {
+    // Only these fields may be edited; employee, company, month and year stay.
+    // Net salary is always worked out here, never taken from the caller.
+    const EDITABLE = ['basicSalary', 'allowances', 'deductions', 'overtime', 'status', 'notes', 'financeStatus', 'holdReleaseDate', 'forceRelease'];
+    const picked: any = {};
+    for (const key of EDITABLE) if ((data as any)?.[key] !== undefined) picked[key] = (data as any)[key];
+    data = picked;
+
+    // A SENT payslip goes back to draft only through Reopen (who / why is kept).
+    if (payroll.status === 'sent' && data.status !== undefined && ['draft', 'pending'].includes(String(data.status))) {
+      throw new BadRequestException('This payslip was already sent. Use Reopen to move it back to draft.');
+    }
+
+    // A PAID payslip is final: only its notes and finance approval may change.
+    if (payroll.status === 'paid') {
+      const same = (k: string) =>
+        k === 'status' ? data.status === 'paid'
+          : ['basicSalary', 'allowances', 'deductions', 'overtime'].includes(k)
+            ? Number((data as any)[k]) === Number((payroll as any)[k] || 0)
+            : false;
+      const blocked = Object.keys(data).filter((k) => !['notes', 'financeStatus'].includes(k) && !same(k));
+      if (blocked.length) {
+        throw new BadRequestException('This salary is already PAID, so its amounts and status can no longer be changed.');
+      }
+    }
+
+    if (payroll.status !== 'paid' && (data.basicSalary !== undefined || data.allowances !== undefined || data.deductions !== undefined || data.overtime !== undefined)) {
       const basic = Number(data.basicSalary !== undefined ? data.basicSalary : payroll.basicSalary);
       const allowances = Number(data.allowances !== undefined ? data.allowances : (payroll.allowances || 0));
       const deductions = Number(data.deductions !== undefined ? data.deductions : (payroll.deductions || 0));
@@ -1886,6 +2264,21 @@ export class FinanceService {
     Object.assign(payroll, data);
     if (payroll.status === 'hold') payroll.heldAmount = Number(payroll.netSalary) || 0;
     const saved = await this.payrollRepository.save(payroll);
+
+    // Tell the employee their salary is on hold (no amount in the message).
+    if (goesHold && !wasHold && saved.employee?.userId) {
+      this.notificationsService
+        .send({
+          title: `${await this.companyLabel(saved.companyId)}: Salary on hold`,
+          message: `Your salary for ${saved.month}/${saved.year} is on hold for now. Please contact HR for details.`,
+          type: 'push',
+          recipientFilter: 'employees',
+          recipientIds: [saved.employee.userId],
+          companyId: saved.companyId,
+          metadata: { type: 'PAYROLL_HOLD', month: saved.month, year: saved.year, status: 'hold' },
+        })
+        .catch((err) => console.error('[FinanceService] Failed to notify employee of hold:', err?.message));
+    }
 
     // Notification Logic for Finance Team
     if (data.financeStatus) {
@@ -1919,69 +2312,101 @@ export class FinanceService {
   async saveCustomHtml(id: string, customPayslipHtml: string, customEmailBodyHtml: string): Promise<Payroll> {
     const payroll = await this.payrollRepository.findOne({ where: { id } });
     if (!payroll) throw new NotFoundException('Payroll not found');
-    payroll.customPayslipHtml = customPayslipHtml;
+    if (payroll.status === 'paid') {
+      throw new BadRequestException('This salary is already PAID, so its payslip can no longer be changed.');
+    }
+    // Display only: amounts stay as on the record (see applyRecordAmountsToHtml)
+    payroll.customPayslipHtml = this.applyRecordAmountsToHtml(customPayslipHtml, payroll);
     payroll.customEmailBodyHtml = customEmailBodyHtml;
-    this.syncPayrollValuesFromHtml(payroll, customPayslipHtml);
     return this.payrollRepository.save(payroll);
   }
 
-  private syncPayrollValuesFromHtml(payroll: Payroll, payslipHtml: string) {
-    if (!payslipHtml) return;
-    const extractInputValue = (html: string, id: string): string | null => {
-      const regex1 = new RegExp(`<input[^>]*id\\s*=\\s*["']${id}["'][^>]*value\\s*=\\s*["']([^"']*)["']`, 'i');
-      const match1 = html.match(regex1);
-      if (match1) return match1[1];
-
-      const regex2 = new RegExp(`<input[^>]*value\\s*=\\s*["']([^"']*)["'][^>]*id\\s*=\\s*["']${id}["']`, 'i');
-      const match2 = html.match(regex2);
-      if (match2) return match2[1];
-
-      return null;
+  /**
+   * Payslip HTML is display only. Its amount boxes (gross, allowances,
+   * overtime, deductions, net, LWP) are set to the payroll record's numbers, so
+   * the PDF can never show a different amount from what is saved and paid.
+   */
+  private applyRecordAmountsToHtml(html: string, payroll: Payroll): string {
+    if (!html) return html;
+    const amounts: Record<string, number> = {
+      grossSalary: payroll.basicSalary,
+      allowances: payroll.allowances,
+      overtime: payroll.overtime,
+      deductions: payroll.deductions,
+      netPayable: payroll.netSalary,
+      lwp: payroll.leaveDeduction,
     };
-
-    const grossSalaryStr = extractInputValue(payslipHtml, 'grossSalary');
-    const allowancesStr = extractInputValue(payslipHtml, 'allowances');
-    const deductionsStr = extractInputValue(payslipHtml, 'deductions');
-    const netPayableStr = extractInputValue(payslipHtml, 'netPayable');
-
-    if (grossSalaryStr !== null) {
-      const val = parseFloat(grossSalaryStr);
-      if (!isNaN(val)) {
-        payroll.basicSalary = val;
-      }
+    let res = html;
+    for (const [id, raw] of Object.entries(amounts)) {
+      const value = String(Math.round(Number(raw) || 0));
+      const regex = new RegExp(`<input[^>]*id\\s*=\\s*["']${id}["'][^>]*>`, 'gi');
+      res = res.replace(regex, (tag) =>
+        /value\s*=/i.test(tag)
+          ? tag.replace(/value\s*=\s*["'][^"']*["']/i, `value="${value}"`)
+          : tag.replace(/\s*\/?>$/, ` value="${value}">`),
+      );
     }
-    if (allowancesStr !== null) {
-      const val = parseFloat(allowancesStr);
-      if (!isNaN(val)) {
-        payroll.allowances = val;
-      }
-    }
-    if (deductionsStr !== null) {
-      const val = parseFloat(deductionsStr);
-      if (!isNaN(val)) {
-        payroll.deductions = val;
-      }
-    }
-    if (netPayableStr !== null) {
-      const val = parseFloat(netPayableStr);
-      if (!isNaN(val)) {
-        payroll.netSalary = val;
-      }
-    }
+    return res;
   }
 
   async deletePayroll(id: string): Promise<{ message: string }> {
     const payroll = await this.payrollRepository.findOne({ where: { id } });
     if (!payroll) throw new NotFoundException('Payroll not found');
-    await this.payrollExtras.rollbackExtras(payroll.id);
+    // A sent or paid payslip took real loan recoveries and paid real claims;
+    // deleting it would give those back and pay them again next month.
+    if (payroll.status === 'sent' || payroll.status === 'paid') {
+      throw new BadRequestException(`A ${payroll.status} payslip cannot be deleted. Reopen it first.`);
+    }
+    // A reopened payslip was sent once: its recoveries and claim refunds
+    // really happened, so they stay. Only a never-sent draft gives them back.
+    if (!payroll.reopenedAt) await this.payrollExtras.rollbackExtras(payroll.id);
     await this.payrollRepository.remove(payroll);
     return { message: 'Payroll deleted successfully' };
+  }
+
+  /**
+   * Move a sent or paid payslip back to draft so it can be corrected and sent
+   * again. Company admin or platform admin only, and only while the company's
+   * allowReopenPayslips HR setting is on. Loan recoveries and claim links stay
+   * as they are; who / when / why is saved on the payslip and in the audit log.
+   */
+  async reopenPayroll(id: string, reason: string, user: any): Promise<Payroll> {
+    const payroll = await this.payrollRepository.findOne({ where: { id }, relations: ['employee'] });
+    if (!payroll) throw new NotFoundException('Payroll not found');
+    const why = String(reason || '').trim();
+    if (why.length < 3) throw new BadRequestException('Give a reason for reopening this payslip.');
+    if (payroll.status !== 'sent' && payroll.status !== 'paid') {
+      throw new BadRequestException('Only a sent or paid payslip can be reopened.');
+    }
+    const companyId = payroll.companyId || payroll.employee?.companyId;
+    if (companyId && !(await this.hrContext.settings(companyId)).allowReopenPayslips) {
+      throw new ForbiddenException('Reopening payslips is turned off for this company. Turn it on in payroll settings.');
+    }
+    const who = this.hrContext.actorName(user);
+    const from = payroll.status;
+    payroll.reopenedFromStatus = from;
+    payroll.reopenedAt = new Date();
+    payroll.reopenedBy = who;
+    payroll.reopenReason = why;
+    payroll.status = 'draft';
+    const stamp = `Reopened from ${from} by ${who} on ${todayIst()}: ${why}`;
+    payroll.notes = payroll.notes ? `${payroll.notes}\n${stamp}` : stamp;
+    const saved = await this.payrollRepository.save(payroll);
+    if (user?.id) {
+      await this.auditLogs
+        .log(user.id, 'PAYSLIP_REOPENED', 'payroll', {
+          payrollId: saved.id, employeeId: saved.employeeId, companyId,
+          month: saved.month, year: saved.year, from, reason: why,
+        })
+        .catch(() => undefined);
+    }
+    return saved;
   }
 
   async sendPayrollEmail(id: string, customHtml?: string, customNotes?: string) {
     const payroll = await this.payrollRepository.findOne({
       where: { id },
-      relations: ['employee', 'employee.user']
+      relations: ['employee', 'employee.user', 'employee.company']
     });
 
     if (!payroll) throw new NotFoundException('Payroll not found');
@@ -1993,7 +2418,9 @@ export class FinanceService {
       throw new BadRequestException('Cannot send salary slip email while payroll is ON HOLD. Please release the hold first.');
     }
 
-    if (customNotes !== undefined) {
+    // A PAID payslip gets a copy only: nothing on it changes.
+    const isPaid = payroll.status === 'paid';
+    if (customNotes !== undefined && !isPaid) {
       payroll.notes = customNotes;
       await this.payrollRepository.save(payroll);
     }
@@ -2008,7 +2435,7 @@ export class FinanceService {
     const pdfBuffer = await this.generatePayrollSlip(id);
 
     await this.notificationsService.send({
-      title: 'Difmo Pvt Ltd: Salary Slip Generated',
+      title: `${await this.companyLabel(payroll.companyId)}: Salary Slip Generated`,
       message: `Your salary slip for ${payroll.month}/${payroll.year} has been generated. Please find the attached payslip for your records.`,
       type: 'email',
       recipientFilter: 'employees',
@@ -2031,18 +2458,20 @@ export class FinanceService {
       }
     });
 
-    payroll.status = 'sent';
-    await this.payrollRepository.save(payroll);
+    if (!isPaid) {
+      payroll.status = 'sent';
+      await this.payrollRepository.save(payroll);
+    }
 
     return { message: 'Email sent successfully with attachment' };
   }
 
   generateStandardPayslipId(payroll: any): string {
-    if (!payroll) return 'DIFMO-PAY-STANDARD-REF';
+    if (!payroll) return 'PAY-STANDARD-REF';
     const employee = payroll.employee || {};
     const company = employee.company || payroll.company || {};
-    const companyName = company.name || 'DIFMO';
-    const companyPrefix = companyName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 5).toUpperCase() || 'DIFMO';
+    const companyName = company.name || 'COMP';
+    const companyPrefix = companyName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 5).toUpperCase() || 'COMP';
 
     const monthNum = Number(payroll.month || new Date().getMonth() + 1);
     const yearNum = Number(payroll.year || new Date().getFullYear());
@@ -2089,13 +2518,14 @@ export class FinanceService {
     const netNum = Number(payroll.netSalary || payroll.basicSalary || 0);
     const netFormatted = netNum.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const basicFormatted = Number(payroll.basicSalary || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const deductionsFormatted = Number((payroll.deductions || 0) + (payroll.leaveDeduction || 0) + (payroll.halfDeduction || 0) + (payroll.lateDeductionAmount || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    // `deductions` already includes the leave, half-day and late cuts
+    const deductionsFormatted = Number(payroll.deductions || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
     const bankName = (payroll.employee as any)?.bankName || 'Registered Bank';
     const rawAccount = String((payroll.employee as any)?.accountNumber || '').trim();
     const accountEnding = rawAccount.length >= 4 ? rawAccount.slice(-4) : (rawAccount || 'XXXX');
 
-    // 0. Payslip ID / Reference (Long & Standard: e.g. DIFMO-PAY-202611-DIF0012-279057)
+    // 0. Payslip ID / Reference (Long & Standard: e.g. ACME-PAY-202611-EMP0012-279057)
     res = res.replace(/\[(payslip\s*id|payslip\s*no|payslip\s*number|slip\s*id|payslip-id|payslip_id|payslip)\]/gi, payslipId);
     res = res.replace(/\{(\s*payslipId|\s*payslip_id|\s*payslipNo|\s*payslipNumber\s*)\}/gi, payslipId);
     res = res.replace(/\$\{(\s*payslipId|\s*payslip_id|\s*payslipNo|\s*payslipNumber|\s*slipId\s*)\}/gi, payslipId);

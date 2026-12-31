@@ -13,8 +13,8 @@ import { Company } from '../companies/company.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AbilityFactory, Action } from '../access-control/ability.factory';
 import { HrSettings } from './hr.entities';
+import { isCeoOrFounder as ceoOrFounder, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
 
-export const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -63,12 +63,36 @@ export const DEFAULT_HR_SETTINGS = {
   recoverLoansInPayroll: true,
   /** Promotions & salary revisions require CEO / Founder approval before applying & emailing. */
   promotionRequiresApproval: true,
+  /** A company admin may change salary / designation directly and approve requests, even with promotionRequiresApproval on. */
+  adminBypassesPromotionApproval: true,
+  /** Overtime claims: how many days back a claim may be made. */
+  overtimeMaxDaysBack: 30,
+  /** Overtime claims may not exceed the hours worked beyond the shift. Off = any hours up to 16 a day. */
+  overtimeCapToWorkedHours: true,
+  /** Shift length used for overtime when the person has no shift (hours). */
+  defaultShiftHours: 8,
+  /** HR may change the dates or type of an approved leave (attendance days are rebuilt). */
+  allowEditApprovedLeave: true,
+  /** Bank transfer file: also include drafts that finance approved (otherwise only sent payslips). */
+  bankFileIncludeApprovedDrafts: false,
+  /** A company admin may reopen a sent or paid payslip (back to draft) to correct it. */
+  allowReopenPayslips: true,
+  /** The HR person who drafts a job offer may also approve it (off = someone else must). Company admins always may. */
+  offerCreatorMayApprove: false,
 };
 export type HrSettingsShape = typeof DEFAULT_HR_SETTINGS;
 
 const DAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
 /** The calendar part of a company that decides which days are working days. */
+/** Statuses that mean the person has left or is not working (see employee status list). */
+const LEFT_STATUSES = new Set(['inactive', 'terminated', 'resigned', 'left']);
+/** True unless the employee's status says they left. A blank status counts as active. */
+export function isActiveEmployee(e?: { status?: string | null } | null): boolean {
+  const st = String(e?.status || 'active').trim().toLowerCase().replace(/[\s_-]+/g, '_');
+  return !LEFT_STATUSES.has(st);
+}
+
 export interface WorkCalendar {
   workingDays?: any;
   saturdayRule?: string;
@@ -76,19 +100,59 @@ export interface WorkCalendar {
 }
 
 /**
- * Working days between two ISO dates (inclusive), using the company's
- * working week, Saturday rule and full-day holidays. Used for leave length.
+ * One work calendar for the whole backend (leave counting, attendance
+ * timeline). When the company has not set its working week, Monday to
+ * Saturday is used with the company's Saturday rule; the Saturday rule itself
+ * defaults to the company column default (2nd Saturday half day).
  */
-export function countWorkingDays(start: string, end: string, cal?: WorkCalendar | null): number {
-  if (!start || !end || start > end) return 0;
+export const DEFAULT_WORKING_DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+export const DEFAULT_SATURDAY_RULE = 'second_saturday_half_day';
+
+/** The company's working weekdays in lower case (default Monday to Saturday). */
+export function companyWorkingDays(cal?: WorkCalendar | null): string[] {
   let wd: any = cal?.workingDays;
   if (typeof wd === 'string') {
     try { wd = JSON.parse(wd); } catch { wd = null; }
   }
-  const working: string[] = Array.isArray(wd) && wd.length
+  return Array.isArray(wd) && wd.length
     ? wd.map((d: any) => String(d).toLowerCase())
-    : ['monday', 'tuesday', 'wednesday', 'thursday', 'friday'];
-  const rule = cal?.saturdayRule || 'all_working';
+    : DEFAULT_WORKING_DAYS;
+}
+
+/** How a Saturday is treated under a Saturday rule (occurrence = 1st..5th of the month). */
+export function saturdayPolicy(occurrence: number, rule?: string | null): 'working' | 'half_day' | 'off' {
+  switch (rule || DEFAULT_SATURDAY_RULE) {
+    case 'all_off': return 'off';
+    case 'all_half_day': return 'half_day';
+    case 'all_working': return 'working';
+    case 'second_saturday_off': return occurrence === 2 ? 'off' : 'working';
+    case 'second_fourth_saturday_off': return (occurrence === 2 || occurrence === 4) ? 'off' : 'working';
+    case 'second_fourth_saturday_half_day': return (occurrence === 2 || occurrence === 4) ? 'half_day' : 'working';
+    case 'second_saturday_half_day':
+    default: return occurrence === 2 ? 'half_day' : 'working';
+  }
+}
+
+/**
+ * What an ISO date is under the company's working week and Saturday rule
+ * (holidays not included): a working day, a half working day or a day off.
+ */
+export function workDayKind(iso: string, cal?: WorkCalendar | null, working = companyWorkingDays(cal)): 'working' | 'half_day' | 'off' {
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  const name = DAY_NAMES[d.getUTCDay()];
+  if (!working.includes(name)) return 'off';
+  if (name === 'saturday') return saturdayPolicy(Math.ceil(d.getUTCDate() / 7), cal?.saturdayRule);
+  return 'working';
+}
+
+/**
+ * Working days between two ISO dates (inclusive), using the company's
+ * working week, Saturday rule and full-day holidays. Used for leave length.
+ * A half-day Saturday counts as a working day.
+ */
+export function countWorkingDays(start: string, end: string, cal?: WorkCalendar | null): number {
+  if (!start || !end || start > end) return 0;
+  const working = companyWorkingDays(cal);
   const fullHolidays = new Set(
     (Array.isArray(cal?.holidays) ? cal!.holidays : [])
       .filter((h) => h && h.type !== 'half')
@@ -99,15 +163,7 @@ export function countWorkingDays(start: string, end: string, cal?: WorkCalendar 
   const last = new Date(`${end}T00:00:00Z`);
   while (d <= last) {
     const iso = toIsoDate(d);
-    const name = DAY_NAMES[d.getUTCDay()];
-    let isWorking = working.includes(name) && !fullHolidays.has(iso);
-    if (isWorking && name === 'saturday') {
-      const occurrence = Math.ceil(d.getUTCDate() / 7);
-      if (rule === 'all_off') isWorking = false;
-      if (rule === 'second_saturday_off' && occurrence === 2) isWorking = false;
-      if (rule === 'second_fourth_saturday_off' && (occurrence === 2 || occurrence === 4)) isWorking = false;
-    }
-    if (isWorking) count++;
+    if (!fullHolidays.has(iso) && workDayKind(iso, cal, working) !== 'off') count++;
     d.setUTCDate(d.getUTCDate() + 1);
   }
   return count;
@@ -130,15 +186,14 @@ export class HrContext {
   ) {}
 
   isSuperAdmin(user: any) {
-    return SUPER_ADMIN_EMAILS.includes(String(user?.email || '').toLowerCase());
+    return isPlatformAdmin(user);
   }
 
   /** CEO, Founder, or Super Admin — authorized to approve promotions & salary revisions. */
   isCeoOrFounder(user: any) {
     if (this.isSuperAdmin(user)) return true;
-    return (user?.roles || []).some((r: any) =>
-      ['ceo', 'founder', 'ceo & founder'].includes(String(r?.name || '').toLowerCase()),
-    );
+    // Only the active company's roles count (a CEO role elsewhere does not).
+    return ceoOrFounder(user);
   }
 
   /** HR admins are the people allowed to edit employees. */
@@ -298,17 +353,30 @@ export class HrContext {
   async directReportIds(managerEmployeeId: string): Promise<string[]> {
     const rows = await this.employees.find({
       where: { reportingManagerId: managerEmployeeId, isDeleted: false } as any,
-      select: ['id'],
+      select: ['id', 'status'],
     });
-    return rows.map((r) => r.id);
+    return rows.filter((r) => isActiveEmployee(r)).map((r) => r.id);
   }
 
   /**
    * HR may act on anyone in the company; a manager only on their direct reports.
    * Returns how the caller is allowed to act, or throws.
    */
-  async assertCanApprove(user: any, employee: Employee): Promise<'hr' | 'manager'> {
+  async assertCanApprove(
+    user: any,
+    employee: Employee,
+    opts: { viewOnly?: boolean } = {},
+  ): Promise<'hr' | 'manager'> {
     this.assertSameCompany(user, employee.companyId);
+    // Looking at your own records (balances, ledger) is fine.
+    if (opts.viewOnly && employee.userId && employee.userId === user?.id) return this.isHr(user) ? 'hr' : 'manager';
+    // Nobody decides their own request (overtime, comp-off, corrections, claims,
+    // loans). It goes to their reporting manager or another HR person. Only the
+    // company admin (who can change any record anyway) and the platform team
+    // are exempt, so a one-person company is not stuck.
+    if (!opts.viewOnly && employee.userId && employee.userId === user?.id && !isCompanyAdmin(user) && !this.isSuperAdmin(user)) {
+      throw new ForbiddenException('You cannot approve your own request. Your manager or another HR person must decide it.');
+    }
     if (this.isHr(user)) return 'hr';
     const me = await this.me(user);
     if (me && employee.reportingManagerId === me.id && me.id !== employee.id) return 'manager';
@@ -383,7 +451,8 @@ export class HrContext {
   async notifyManagerOf(emp: Employee, title: string, message: string, metadata: any = {}) {
     if (!emp.reportingManagerId) return false;
     const mgr = await this.employees.findOne({ where: { id: emp.reportingManagerId } });
-    if (!mgr?.userId) return false;
+    // A manager who left (removed or no longer active) is not told; the caller falls back to HR.
+    if (!mgr?.userId || mgr.isDeleted || !isActiveEmployee(mgr)) return false;
     await this.notifyUsers(emp.companyId, [mgr.userId], title, message, metadata, 'both');
     return true;
   }

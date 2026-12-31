@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
@@ -308,6 +308,8 @@ export class SelfReviewDto {
 
 export class ManagerReviewDto extends SelfReviewDto {
   @IsOptional() @IsNumber() @Min(0) @Max(100) recommendedIncrementPercent?: number;
+  /** HR only: rate before the employee's self review is in. */
+  @IsOptional() @IsBoolean() skipSelfReview?: boolean;
 }
 
 export class FinalizeReviewDto {
@@ -457,4 +459,16 @@ export class TicketUpdateDto {
 
 export class SettingsDto {
   @IsObject() settings: Record<string, any>;
+}
+
+// ── Promotions ────────────────────────────────────────────────────────────
+
+export class PromotionRequestDto {
+  @IsUUID() employeeId: string;
+  @IsOptional()
+  @Transform(({ value }) => (value === null || value === undefined || value === '' ? undefined : String(value).replace(/[,\s]/g, '')))
+  @Matches(/^\d+(\.\d{1,2})?$/, { message: 'Revised salary must be a number' })
+  revisedSalary?: string;
+  @IsOptional() @IsUUID() newDesignationId?: string;
+  @IsOptional() @IsDateString() effectiveDate?: string;
 }

@@ -49,7 +49,11 @@ export class Client {
   @Column({ default: 'Medium' })
   priority: string;
 
-  @Column({ type: 'decimal', precision: 12, scale: 2, default: 0 })
+  // Postgres returns decimals as strings; read the budget back as a number.
+  @Column({
+    type: 'decimal', precision: 12, scale: 2, default: 0,
+    transformer: { to: (v: any) => v, from: (v: any) => (v === null || v === undefined ? v : Number(v)) },
+  })
   budget: number;
 
   @Column({ nullable: true })

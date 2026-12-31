@@ -97,11 +97,11 @@ export class TasksController {
   @CheckAbilities({ action: Action.Read, subject: 'task' })
   async move(
     @Param('id') id: string,
-    @Body() body: { status: string; order: number },
+    @Body() body: { status: string; order?: number; beforeId?: string | null },
     @Request() req: any,
   ) {
     const actor = await this.tasksService.resolveActor(req.user);
-    return this.tasksService.moveTask(id, body?.status, body?.order ?? 0, actor);
+    return this.tasksService.moveTask(id, body?.status, body?.order ?? 0, actor, body?.beforeId ?? null);
   }
 
   // Assignee response: accept or decline a task (initially pending).

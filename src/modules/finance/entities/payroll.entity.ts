@@ -148,6 +148,23 @@ export class Payroll {
   @Column({ type: 'date', nullable: true })
   holdReleasedOn: string | null;
 
+  // ── Reopen ──────────────────────────────────────────────────────────
+  // Set when an admin moved a sent or paid payslip back to draft. Its loan
+  // recoveries and claim links stay (the money really moved), so deleting a
+  // reopened draft does not give them back. See FinanceService.reopenPayroll.
+  @Column({ type: 'timestamptz', nullable: true })
+  reopenedAt: Date | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  reopenedBy: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  reopenReason: string | null;
+
+  /** Status the payslip had before it was reopened (sent / paid). */
+  @Column({ type: 'varchar', nullable: true })
+  reopenedFromStatus: string | null;
+
   // ── Statutory deductions and extras (hr module) ──
   @Column({ type: 'float', default: 0 }) pfEmployee: number;
   @Column({ type: 'float', default: 0 }) pfEmployer: number;

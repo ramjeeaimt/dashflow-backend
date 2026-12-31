@@ -50,14 +50,12 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { Notification } from './modules/notifications/entities/notification.entity';
 import { FcmToken } from './modules/notifications/entities/fcm-token.entity';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
-import { AllProject } from './modules/project/project.entity';
-import { AllProjectModule } from './modules/project/project.module';
 import { ClientsModule } from './modules/clients/clients.module';
 import { Client } from './modules/clients/client.entity';
 import { UploadModule } from './modules/upload/upload.module';
 import { CloudinaryModule } from './modules/cloudinary/cloudinary.module';
 import { Invoice } from './modules/invoices/invoice.entity';
-import { CompaniesModule } from './modules/companyGstDocs/copmanies.Gst.modules';
+import { CompaniesModule } from './modules/companyGstDocs/copmanies.Gst.modules'; // file name kept: clients.module imports it too
 import { CompanyGst } from './modules/companyGstDocs/company.Gst.entity';
 import { JobsModule } from './modules/jobs/jobs.module';
 import { HrModule } from './modules/hr/hr.module';
@@ -98,15 +96,19 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
         // DATABASE_URL is only a shared fallback when the env-specific one is
         // unset. There is deliberately NO cross-fallback between dev and prod so
         // a running environment can never silently connect to the other's data.
-        const fallbackProdUrl =
-          'postgresql://postgres.raqaqsmmmbjjhnvxjmyy:O6x5zmzc6ekjfuMy@aws-1-ap-south-1.pooler.supabase.com:6543/postgres';
         const envSpecificUrl = isProd
           ? configService.get<string>('DATABASE_URL_PROD')
           : configService.get<string>('DATABASE_URL_DEV');
         const dbUrl =
           envSpecificUrl ||
-          configService.get<string>('DATABASE_URL') ||
-          (isProd ? fallbackProdUrl : undefined);
+          configService.get<string>('DATABASE_URL');
+        // No address in the code: a missing setting must stop the start, not
+        // quietly connect somewhere.
+        if (!dbUrl) {
+          throw new Error(
+            `[DB] ${isProd ? 'DATABASE_URL_PROD' : 'DATABASE_URL_DEV'} (or DATABASE_URL) is not set.`,
+          );
+        }
 
         const usingFallback = !envSpecificUrl && !!dbUrl;
         console.log(`[DB] NODE_ENV=${env} -> using ${isProd ? 'DATABASE_URL_PROD' : 'DATABASE_URL_DEV'}${usingFallback ? ' (MISSING — fell back to DATABASE_URL)' : ''}`);
@@ -138,7 +140,6 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
           Expense,
           AuditLog,
           TimeEntry,
-          AllProject,
           Notification,
           FcmToken,
           Invoice,
@@ -167,24 +168,41 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
           ...HR_ENTITIES,
         ];
         if (dbUrl) {
+          // Schema auto-sync can alter or drop columns, so it runs only when
+          // DB_SYNCHRONIZE=true is set on purpose, never in production, and
+          // never against the production database address. Schema changes
+          // go through src/migrations.
+          const prodUrl = configService.get<string>('DATABASE_URL_PROD');
+          const hostOf = (url?: string) => (url ? url.split('@')[1]?.split('/')[0] || '' : '');
+          const pointsAtProd = !!prodUrl && hostOf(prodUrl) !== '' && hostOf(prodUrl) === hostOf(dbUrl);
+          const synchronize =
+            configService.get<string>('DB_SYNCHRONIZE') === 'true' && env !== 'production' && !pointsAtProd;
+          if (configService.get<string>('DB_SYNCHRONIZE') === 'true' && !synchronize) {
+            console.warn('[DB] DB_SYNCHRONIZE=true ignored: production, or the production database address.');
+          }
+
+          // Certificate check: on with DB_SSL_REJECT_UNAUTHORIZED=true, using
+          // the provider's CA from DB_SSL_CA (PEM text, \n for line breaks)
+          // when given. Off by default so existing pooler links keep working.
+          const ca = (configService.get<string>('DB_SSL_CA') || '').replace(/\\n/g, '\n') || undefined;
+          const ssl = {
+            rejectUnauthorized: configService.get<string>('DB_SSL_REJECT_UNAUTHORIZED') === 'true',
+            ...(ca ? { ca } : {}),
+          };
+          if (!ssl.rejectUnauthorized) {
+            console.warn('[DB] Server certificate not checked. Set DB_SSL_REJECT_UNAUTHORIZED=true (and DB_SSL_CA) to check it.');
+          }
           return {
             type: 'postgres',
             url: dbUrl,
             entities,
-            // Auto-sync only outside production; prod schema changes must go through migrations
-            synchronize:
-              env !== 'production' &&
-              (configService.get<string>('DB_SYNCHRONIZE') === 'true' || env === 'development'),
-            ssl: {
-              rejectUnauthorized: false,
-            },
+            synchronize,
+            ssl,
             extra: {
               max: 20,
               idleTimeoutMillis: 30000,
               connectionTimeoutMillis: 10000,
-              ssl: {
-                rejectUnauthorized: false,
-              },
+              ssl,
             },
             retryAttempts: 10,
             retryDelay: 3000,
@@ -221,7 +239,6 @@ import { ConnectorsModule } from './modules/connectors/connectors.module';
     FinanceModule,
     AuditLogModule,
     TimeTrackingModule,
-    AllProjectModule,
     NotificationsModule,
     ClientsModule,
     UploadModule,

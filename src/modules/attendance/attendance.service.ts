@@ -22,6 +22,18 @@ import { Employee } from '../employees/employee.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { WFHRequestsService } from '../wfh-requests/wfh-requests.service';
 import { MailService } from '../mail/mail.service';
+import { DEFAULT_SATURDAY_RULE, companyWorkingDays, countWorkingDays, workDayKind } from '../hr/hr.common';
+
+/** Values the `status` column (a DB enum) accepts. */
+export const ATTENDANCE_STATUSES = ['present', 'absent', 'leave', 'half-day', 'early_departure', 'late', 'early_checkin', 'wfh'];
+
+/** On serverless hosts the function may freeze once the response is sent, so wait for mails/pushes there. */
+async function flushSideEffects(tasks: Promise<any>[]): Promise<void> {
+  if (!tasks.length) return;
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    await Promise.allSettled(tasks);
+  }
+}
 
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -45,15 +57,18 @@ function daysBetween(start: string, end: string): number {
   return Math.round(ms / (1000 * 60 * 60 * 24)) + 1;
 }
 
-/** Minutes from `from` to `to` ('HH:mm[:ss]'), wrapping past midnight. */
+/**
+ * Minutes from `from` to `to` ('HH:mm[:ss]') on the same day. A `to` earlier
+ * than `from` counts as 0 (no wrap past midnight): records are one calendar day,
+ * and a wrap turned a next-morning check-out into 22+ hours.
+ */
 function minutesBetween(from: string, to: string): number {
   const toMinutes = (t: string) => {
     const [h, m, sec] = String(t).split(':').map(Number);
     return h * 60 + (m || 0) + (sec || 0) / 60;
   };
-  let diff = toMinutes(to) - toMinutes(from);
-  if (diff < 0) diff += 24 * 60;
-  return Math.round(diff);
+  const diff = toMinutes(to) - toMinutes(from);
+  return Math.max(0, Math.round(diff));
 }
 
 /**
@@ -86,16 +101,35 @@ const OUTING_REASON_LABELS: Record<string, string> = {
 
 @Injectable()
 export class AttendanceService {
-  // Office coordinates: 26.8604635, 81.0199275
+  /** Used when a company has set its office point but no radius. */
+  private readonly DEFAULT_RADIUS_METERS = 350;
 
-  private readonly OFFICE_LAT = 26.8604635;
-  private readonly OFFICE_LNG = 81.0199275;
+  /**
+   * The company's office geofence, or null when the company has not set an
+   * office location (then check-in is not geofenced and nothing is "office" by distance).
+   */
+  private officeFence(company: any): { lat: number; lng: number; radius: number } | null {
+    const lat = company?.officeLatitude;
+    const lng = company?.officeLongitude;
+    if (lat == null || lng == null || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+      return null;
+    }
+    const radius = Number(company?.officeRadiusMeters);
+    return {
+      lat: Number(lat),
+      lng: Number(lng),
+      radius: Number.isFinite(radius) && radius > 0 ? radius : this.DEFAULT_RADIUS_METERS,
+    };
+  }
 
-  //for testing wfo
-  // private readonly OFFICE_LAT = 26.8704635;
-  // private readonly OFFICE_LNG = 81.0189275;
+  private hasCoordinates(lat: any, lng: any): boolean {
+    return lat != null && lng != null && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng));
+  }
 
-  private readonly MAX_DISTANCE_METERS = 350;
+  /** Postgres unique-index violation. */
+  private isUniqueViolation(e: any): boolean {
+    return e?.code === '23505' || e?.driverError?.code === '23505' || /UNIQUE constraint failed/i.test(String(e?.message));
+  }
 
   constructor(
     @InjectRepository(Attendance)
@@ -119,15 +153,43 @@ export class AttendanceService {
    * null for a planned day off (no late / early rules apply).
    */
   private async rosterStart(employeeId: string, date: string): Promise<string | null | undefined> {
+    const shift = await this.rosterShift(employeeId, date);
+    return shift === null ? null : shift?.startTime ?? undefined;
+  }
+
+  /** The rostered shift for one day: undefined = not planned, null = planned day off. */
+  private async rosterShift(employeeId: string, date: string): Promise<Shift | null | undefined> {
     try {
       const entry = await this.rosterRepository.findOne({ where: { employeeId, date } });
       if (!entry) return undefined;
       if (!entry.shiftId) return null;
-      const shift = await this.shiftRepository.findOne({ where: { id: entry.shiftId } });
-      return shift?.startTime ?? undefined;
+      return (await this.shiftRepository.findOne({ where: { id: entry.shiftId } })) ?? undefined;
     } catch {
       return undefined;
     }
+  }
+
+  /** Refuses a status the database enum would reject (that used to be a 500). */
+  private assertStatus(status: any) {
+    if (status !== undefined && status !== null && status !== '' && !ATTENDANCE_STATUSES.includes(String(status))) {
+      throw new BadRequestException(`Status must be one of: ${ATTENDANCE_STATUSES.join(', ')}`);
+    }
+  }
+
+  /** Tells the employee a manager changed their attendance. Never tells the person who made the change. */
+  private tellEmployeeAboutEdit(employee: Employee | null | undefined, date: string, what: string, actorUserId?: string): Promise<any> {
+    if (!employee?.userId || !employee.companyId || employee.userId === actorUserId) return Promise.resolve();
+    return this.notificationsService
+      .send({
+        title: 'Attendance updated',
+        message: `Your attendance for ${date} was changed: ${what}.`,
+        type: 'push',
+        recipientFilter: 'custom',
+        recipientIds: [employee.userId],
+        companyId: employee.companyId,
+        metadata: { type: 'attendance', severity: 'info', date },
+      })
+      .catch((err) => console.error('[AttendanceService] Attendance edit notification failed:', err));
   }
 
   private calculateDistance(
@@ -186,7 +248,12 @@ export class AttendanceService {
     return [...new Set(adminEmails)].filter(email => !!email);
   }
 
-  async checkIn(checkInDto: CheckInDto): Promise<Attendance> {
+  /**
+   * `enforceGeofence` is true when the person punches for themselves. A manager
+   * recording someone else's check-in (single or bulk) is not geofenced.
+   */
+  async checkIn(checkInDto: CheckInDto, opts: { enforceGeofence?: boolean } = {}): Promise<Attendance> {
+    const enforceGeofence = opts.enforceGeofence !== false;
     console.log('[AttendanceService] checkIn initiated for employeeId:', checkInDto.employeeId);
     const today = this.getISTDateString();
     console.log('[AttendanceService] Date:', today);
@@ -238,28 +305,36 @@ export class AttendanceService {
       const onApprovedWFH = await this.wfhRequestsService.isEmployeeOnWFH(employeeRecord.id, today);
       console.log('[AttendanceService] onApprovedWFH:', onApprovedWFH);
 
+      const fence = this.officeFence(employeeRecord.company);
       const requiresGeofenceCheck =
-        !onApprovedWFH && (
+        enforceGeofence && !!fence && !onApprovedWFH && (
           employeeRecord.employeeType === 'office' ||
           (employeeRecord.employeeType === 'hybrid' && !employeeRecord.workFromHome)
         );
 
-      if (checkInDto.latitude && checkInDto.longitude) {
-        const distance = this.calculateDistance(
-          checkInDto.latitude,
-          checkInDto.longitude,
-          this.OFFICE_LAT,
-          this.OFFICE_LNG,
+      const hasCoords = this.hasCoordinates(checkInDto.latitude, checkInDto.longitude);
+      if (requiresGeofenceCheck && !hasCoords) {
+        throw new BadRequestException(
+          'Your location is needed to check in at the office. Turn on location and try again.',
         );
-        console.log('[AttendanceService] Distance:', distance, 'MAX:', this.MAX_DISTANCE_METERS);
+      }
 
-        if (distance <= this.MAX_DISTANCE_METERS) {
+      if (fence && hasCoords) {
+        const distance = this.calculateDistance(
+          Number(checkInDto.latitude),
+          Number(checkInDto.longitude),
+          fence.lat,
+          fence.lng,
+        );
+        console.log('[AttendanceService] Distance:', distance, 'MAX:', fence.radius);
+
+        if (distance <= fence.radius) {
           isWithinOfficeRange = true;
         }
 
-        if (requiresGeofenceCheck && distance > this.MAX_DISTANCE_METERS) {
+        if (requiresGeofenceCheck && distance > fence.radius) {
           throw new ForbiddenException(
-            `You are ${Math.round(distance)}m away. You must be within ${this.MAX_DISTANCE_METERS}m of the office to check in.`,
+            `You are ${Math.round(distance)}m away. You must be within ${fence.radius}m of the office to check in.`,
           );
         }
       }
@@ -328,6 +403,7 @@ export class AttendanceService {
     const ist = this.getISTTimeParts();
     const checkInTime = ist.timeString;
 
+    const tasks: Promise<any>[] = [];
     let status = 'present';
     let isLate = false;
     let onApprovedWFH = false;
@@ -352,14 +428,16 @@ export class AttendanceService {
 
       if (targetTime) {
         const [targetHour, targetMinute] = targetTime.split(':').map(Number);
-        const lateThreshold = 15;
+        // The company's grace period; 0 / not set keeps the old 15 minutes.
+        const companyThreshold = Number(resolvedEmployee.company?.lateThresholdMinutes);
+        const lateThreshold = Number.isFinite(companyThreshold) && companyThreshold > 0 ? companyThreshold : 15;
         const targetTotalMinutes = targetHour * 60 + targetMinute + lateThreshold;
         const checkInTotalMinutes = ist.hours * 60 + ist.minutes;
 
         if (checkInTotalMinutes > targetTotalMinutes) {
           status = 'late';
           isLate = true;
-          this.notificationsService.send({
+          tasks.push(this.notificationsService.send({
             title: 'Late Check-in',
             message: `You checked in late at ${checkInTime}. Scheduled time: ${targetTime}.`,
             type: 'push',
@@ -367,10 +445,10 @@ export class AttendanceService {
             recipientIds: [resolvedEmployee.userId],
             companyId: resolvedEmployee.companyId,
             metadata: { type: 'attendance', selfAction: true, severity: 'warning' },
-          }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr));
+          }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr)));
         } else if (checkInTotalMinutes < targetHour * 60 + targetMinute) {
           status = 'early_checkin';
-          this.notificationsService.send({
+          tasks.push(this.notificationsService.send({
             title: 'Early Check-in',
             message: `You checked in early at ${checkInTime}. Scheduled time: ${targetTime}.`,
             type: 'push',
@@ -378,14 +456,15 @@ export class AttendanceService {
             recipientIds: [resolvedEmployee.userId],
             companyId: resolvedEmployee.companyId,
             metadata: { type: 'attendance', selfAction: true, severity: 'info' },
-          }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr));
+          }).catch(nErr => console.error('[AttendanceService] Notification error:', nErr)));
         }
       }
     } catch (e) {
       console.error('[AttendanceService] Error determining status:', e);
     }
 
-    const finalStatus = onApprovedWFH ? 'wfh' : status;
+    // Work mode lives in `location` ('WFH'); a late check-in on a WFH day is still 'late'.
+    const finalStatus = onApprovedWFH && !isLate ? 'wfh' : status;
 
     const attendance = this.attendanceRepository.create({
       employeeId: checkInDto.employeeId,
@@ -397,8 +476,22 @@ export class AttendanceService {
     });
 
     console.log(`[AttendanceService] Saving attendance record for employee ${checkInDto.employeeId} with status: ${finalStatus}`);
+    let saved: Attendance;
     try {
-      const saved = await this.attendanceRepository.save(attendance);
+      saved = await this.attendanceRepository.save(attendance);
+    } catch (e) {
+      // A double tap / retry raced past the "already checked in" read above and hit
+      // the unique (employeeId, date) index: return the row that won instead of an error.
+      if (this.isUniqueViolation(e)) {
+        const existing = await this.attendanceRepository.findOne({
+          where: { employeeId: checkInDto.employeeId, date: today as any },
+        });
+        if (existing) return existing;
+      }
+      console.error('[AttendanceService] Database save error:', e);
+      throw e;
+    }
+    try {
       console.log('[AttendanceService] Success! ID:', saved.id);
 
       // Trigger Email Notifications
@@ -416,7 +509,7 @@ export class AttendanceService {
 
         // Send standard check-in FCM push to employee if NOT late (late/early already sent earlier)
         if (!isLate) {
-          this.notificationsService.send({
+          tasks.push(this.notificationsService.send({
             title: 'Check-In Successful',
             message: `You successfully checked in at ${saved.checkInTime}.`,
             type: 'push',
@@ -424,33 +517,34 @@ export class AttendanceService {
             recipientIds: [employee.userId],
             companyId: company?.id || '',
             metadata: { type: 'attendance', selfAction: true, severity: 'success' },
-          }).catch(err => console.error('[AttendanceService] FCM Check-In Employee failed:', err));
+          }).catch(err => console.error('[AttendanceService] FCM Check-In Employee failed:', err)));
         }
 
         // Send check-in email to Employee
         if (company?.enableCheckInEmailAlert !== false) {
-          this.mailService.sendCheckInEmail(employee.user.email, {
+          tasks.push(this.mailService.sendCheckInEmail(employee.user.email, {
             employeeName: empName,
             time: saved.checkInTime,
             status: saved.status,
             date: today,
             ...companyCtx,
-          }).catch(err => console.error('[AttendanceService] Check-In email failed:', err));
+          }).catch(err => console.error('[AttendanceService] Check-In email failed:', err)));
         }
 
         // Send late warning email if applicable
         if (isLate && (company?.enableLateEmailAlert !== false)) {
-          this.mailService.sendLateWarningEmail(employee.user.email, {
+          tasks.push(this.mailService.sendLateWarningEmail(employee.user.email, {
             employeeName: empName,
             checkInTime: saved.checkInTime,
-            scheduledTime: employee.startTime || employee.checkInTime || company?.openingTime || '',
+            // The time the late rule used (roster shift first)
+            scheduledTime: targetTime || employee.startTime || employee.checkInTime || company?.openingTime || '',
             date: today,
             ...companyCtx,
-          }).catch(err => console.error('[AttendanceService] Late warning email failed:', err));
+          }).catch(err => console.error('[AttendanceService] Late warning email failed:', err)));
         }
 
         // Notify Admins of Check-in (Email + FCM)
-        this.getAdminEmails(employee).then(admins => {
+        tasks.push(this.getAdminEmails(employee).then(admins => {
           const statusLabel = saved.status === 'late' ? 'Arrived Late' : 'Checked In';
 
           // Send Email to Admins
@@ -482,9 +576,10 @@ export class AttendanceService {
             metadata: { type: 'attendance', severity: saved.status === 'late' ? 'warning' : 'info' },
           }).catch(err => console.error('[AttendanceService] FCM Admin Check-In failed:', err));
 
-        }).catch(err => console.error('[AttendanceService] Admin lookup failed for check-in notification:', err));
+        }).catch(err => console.error('[AttendanceService] Admin lookup failed for check-in notification:', err)));
       }
 
+      await flushSideEffects(tasks);
       return saved;
     } catch (e) {
       console.error('[AttendanceService] Database save error:', e);
@@ -503,7 +598,7 @@ export class AttendanceService {
 
     for (const employeeId of employeeIds) {
       try {
-        await this.checkIn({ employeeId, notes, location: 'Bulk Check-in' });
+        await this.checkIn({ employeeId, notes, location: 'Bulk Check-in' }, { enforceGeofence: false });
         results.success.push(employeeId);
       } catch (error) {
         results.failed.push({ employeeId, error: error.message });
@@ -526,22 +621,37 @@ export class AttendanceService {
       throw new BadRequestException('Already checked out');
     }
 
+    // Only today's record can be checked out. A forgotten check-out from an earlier
+    // day would otherwise get a wrong total (e.g. 10:00 -> next day 09:00).
+    if (toDateString(attendance.date) !== this.getISTDateString()) {
+      throw new BadRequestException(
+        `This check-in is from ${toDateString(attendance.date)}, so it can't be checked out today. Ask for an attendance correction for that day instead.`,
+      );
+    }
+
     // Geofencing Check for Checkout
     const employee = await this.employeeService.findOne(attendance.employeeId);
+    const fence = this.officeFence(employee?.company);
+    // Same rule as check-in: an approved WFH day is not geofenced (also when it was approved after check-in).
+    const onApprovedWFH = employee
+      ? await this.wfhRequestsService.isEmployeeOnWFH(employee.id, this.getISTDateString()).catch(() => false)
+      : false;
     const requiresGeofenceCheckout =
-      employee?.employeeType === 'office' ||
-      (employee?.employeeType === 'hybrid' && !employee.workFromHome);
-
-    if (employee && requiresGeofenceCheckout && checkOutDto.latitude && checkOutDto.longitude) {
-      const distance = this.calculateDistance(
-        checkOutDto.latitude,
-        checkOutDto.longitude,
-        this.OFFICE_LAT,
-        this.OFFICE_LNG,
+      !!fence && !onApprovedWFH && attendance.status !== 'wfh' && attendance.location !== 'WFH' && (
+        employee?.employeeType === 'office' ||
+        (employee?.employeeType === 'hybrid' && !employee.workFromHome)
       );
-      if (distance > this.MAX_DISTANCE_METERS) {
+
+    if (employee && fence && requiresGeofenceCheckout && this.hasCoordinates(checkOutDto.latitude, checkOutDto.longitude)) {
+      const distance = this.calculateDistance(
+        Number(checkOutDto.latitude),
+        Number(checkOutDto.longitude),
+        fence.lat,
+        fence.lng,
+      );
+      if (distance > fence.radius) {
         throw new ForbiddenException(
-          `You are ${Math.round(distance)}m away. You must be within ${this.MAX_DISTANCE_METERS}m of the office to check out.`,
+          `You are ${Math.round(distance)}m away. You must be within ${fence.radius}m of the office to check out.`,
         );
       }
     }
@@ -571,14 +681,20 @@ export class AttendanceService {
 
     attendance.checkOutTime = checkOutTime;
 
-    // Early departure logic
-    const targetEndTime = employee?.endTime || '17:00';
+    // Early departure: shift end from the roster, then the person, then the company.
+    // "Left early" is its own flag; only a plain 'present' day also changes status (as before).
+    const rostered = await this.rosterShift(attendance.employeeId, toDateString(attendance.date));
+    const targetEndTime = rostered === null
+      ? null
+      : rostered?.endTime || employee?.endTime || employee?.company?.closingTime || '17:00';
+    attendance.leftEarly = false;
     if (targetEndTime) {
       const [endHour, endMinute] = targetEndTime.split(':').map(Number);
       const endTotalMinutes = endHour * 60 + (endMinute || 0);
       const nowTotalMinutes = ist.hours * 60 + ist.minutes;
 
-      if (nowTotalMinutes < endTotalMinutes) {
+      if (Number.isFinite(endTotalMinutes) && nowTotalMinutes < endTotalMinutes) {
+        attendance.leftEarly = true;
         if (attendance.status === 'present') {
           attendance.status = 'early_departure';
         }
@@ -590,6 +706,7 @@ export class AttendanceService {
     }
 
     const saved = await this.attendanceRepository.save(attendance);
+    const tasks: Promise<any>[] = [];
 
     // Trigger Email Notification
     if (employee?.user?.email) {
@@ -606,7 +723,7 @@ export class AttendanceService {
       const formattedTime = this.formatTo12Hour(saved.checkOutTime);
       const formattedCheckInTime = this.formatTo12Hour(saved.checkInTime);
       if (co?.enableCheckOutEmailAlert !== false) {
-        this.mailService.sendCheckOutEmail(employee.user.email, {
+        tasks.push(this.mailService.sendCheckOutEmail(employee.user.email, {
           employeeName: empName,
           checkInTime: formattedCheckInTime,
           time: saved.checkOutTime,
@@ -614,11 +731,11 @@ export class AttendanceService {
           workHours: saved.workHours || 0,
           overtime: saved.overtime || 0,
           ...companyCtx,
-        }).catch(err => console.error('[AttendanceService] Check-out email failed:', err));
+        }).catch(err => console.error('[AttendanceService] Check-out email failed:', err)));
       }
 
       // Add FCM for Employee Checkout
-      this.notificationsService.send({
+      tasks.push(this.notificationsService.send({
         title: 'Check-Out Successful',
         message: `You successfully checked out at ${formattedTime}. Daily total: ${saved.workHours || 0} hours.`,
         type: 'push',
@@ -626,10 +743,10 @@ export class AttendanceService {
         recipientIds: [employee.userId],
         companyId: co?.id || '',
         metadata: { type: 'attendance', selfAction: true, severity: 'info' },
-      }).catch(err => console.error('[AttendanceService] FCM Check-Out Employee failed:', err));
+      }).catch(err => console.error('[AttendanceService] FCM Check-Out Employee failed:', err)));
 
       // Notify Admins of Check-out
-      this.getAdminEmails(employee)
+      tasks.push(this.getAdminEmails(employee)
         .then(admins => {
           if (co?.enableCheckOutEmailAlert !== false) {
             admins.forEach(adminEmail => {
@@ -660,23 +777,41 @@ export class AttendanceService {
             metadata: { type: 'attendance', severity: 'info' },
           }).catch(err => console.error('[AttendanceService] FCM Admin Check-Out failed:', err));
         })
-        .catch(err => console.error('[AttendanceService] Admin lookup failed for check-out notification:', err));
+        .catch(err => console.error('[AttendanceService] Admin lookup failed for check-out notification:', err)));
     }
 
+    await flushSideEffects(tasks);
     return saved;
   }
 
   async create(createAttendanceDto: CreateAttendanceDto): Promise<Attendance> {
+    this.assertStatus((createAttendanceDto as any).status);
     const attendance = this.attendanceRepository.create(createAttendanceDto);
 
-    if (attendance.checkInTime && attendance.checkOutTime) {
-      attendance.workHours = computeWorkHours(
-        attendance.checkInTime,
-        attendance.checkOutTime,
-      ).workHours;
+    const existing = await this.attendanceRepository.findOne({
+      where: { employeeId: attendance.employeeId, date: attendance.date as any },
+    });
+    if (existing) {
+      throw new BadRequestException('This person already has an attendance record for that day. Edit that record instead.');
     }
 
-    return this.attendanceRepository.save(attendance);
+    if (attendance.checkInTime && attendance.checkOutTime) {
+      const { workHours, overtime } = computeWorkHours(
+        attendance.checkInTime,
+        attendance.checkOutTime,
+      );
+      attendance.workHours = workHours;
+      attendance.overtime = overtime;
+    }
+
+    try {
+      return await this.attendanceRepository.save(attendance);
+    } catch (e) {
+      if (this.isUniqueViolation(e)) {
+        throw new BadRequestException('This person already has an attendance record for that day. Edit that record instead.');
+      }
+      throw e;
+    }
   }
 
   // Present-count per day in one grouped query — for dashboard charts.
@@ -813,36 +948,12 @@ export class AttendanceService {
 
 
     const company = employee.company;
-    const saturdayRule = company?.saturdayRule || 'second_saturday_half_day';
+    // Same work calendar as leave counting (hr.common): company working week,
+    // else Monday to Saturday, with the company's Saturday rule.
+    const saturdayRule = company?.saturdayRule || DEFAULT_SATURDAY_RULE;
     const holidays: Array<{ id: string; name: string; date: string; type: 'full' | 'half'; description?: string }> =
       Array.isArray(company?.holidays) ? company.holidays : [];
-
-    let companyWorkingDays = company?.workingDays;
-    if (typeof companyWorkingDays === 'string') {
-      try { companyWorkingDays = JSON.parse(companyWorkingDays); } catch (e) {}
-    }
-    const workingDaysList = (Array.isArray(companyWorkingDays) && companyWorkingDays.length > 0
-      ? companyWorkingDays
-      : ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'])
-      .map((d: any) => String(d).toLowerCase());
-
-    const getSaturdayOccurrence = (dateStr: string): number => {
-      const dayOfMonth = parseInt(dateStr.split('-')[2], 10);
-      return Math.ceil(dayOfMonth / 7);
-    };
-
-    const resolveSaturdayPolicy = (occurrence: number, rule: string): 'working' | 'half_day' | 'off' => {
-      switch (rule) {
-        case 'all_off': return 'off';
-        case 'all_half_day': return 'half_day';
-        case 'all_working': return 'working';
-        case 'second_saturday_half_day': return occurrence === 2 ? 'half_day' : 'working';
-        case 'second_saturday_off': return occurrence === 2 ? 'off' : 'working';
-        case 'second_fourth_saturday_off': return (occurrence === 2 || occurrence === 4) ? 'off' : 'working';
-        case 'second_fourth_saturday_half_day': return (occurrence === 2 || occurrence === 4) ? 'half_day' : 'working';
-        default: return occurrence === 2 ? 'half_day' : 'working';
-      }
-    };
+    const workingDaysList = companyWorkingDays(company as any);
 
     const today = this.getISTDateString();
     const days: any[] = [];
@@ -868,15 +979,12 @@ export class AttendanceService {
       let saturdayPolicy: 'working' | 'half_day' | 'off' = 'working';
       let saturdayIndex = 0;
       if (isSaturday) {
-        saturdayIndex = getSaturdayOccurrence(date);
-        saturdayPolicy = resolveSaturdayPolicy(saturdayIndex, saturdayRule);
+        saturdayIndex = Math.ceil(parseInt(date.split('-')[2], 10) / 7);
       }
+      const dayKind = workDayKind(date, { workingDays: workingDaysList, saturdayRule }, workingDaysList);
+      if (isSaturday) saturdayPolicy = dayKind === 'off' ? 'off' : dayKind;
 
-      const isSunday = weekday === 0;
-      const fullDayName = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][weekday];
-      const isScheduledWorkingDay = workingDaysList.includes(fullDayName);
-      
-      const isWeekend = isSunday || (!isScheduledWorkingDay && !isSaturday) || (isSaturday && saturdayPolicy === 'off');
+      const isWeekend = dayKind === 'off';
       const isFuture = date > today;
 
       // Detect if employee punched in on a past day but never punched out (unclosed punch)
@@ -925,6 +1033,7 @@ export class AttendanceService {
         checkInTime: record?.checkInTime || null,
         checkOutTime: record?.checkOutTime || null,
         isMissingCheckout,
+        leftEarly: Boolean(record?.leftEarly),
         workHours: record?.workHours != null ? Number(record.workHours) : null,
         overtime: record?.overtime != null ? Number(record.overtime) : null,
         location: record?.location || null,
@@ -987,7 +1096,12 @@ export class AttendanceService {
               endDate: toDateString(rejectedLeave.endDate),
               adminComment: rejectedLeave.adminComment || 'Deduct two days of salary',
               reviewedByName: (rejectedLeave as any).reviewedByName || 'Admin',
-              deductDays: Number((rejectedLeave as any).deductDays) || 2,
+              // A set 0 stays 0 (no penalty); only a missing value falls back to 2.
+              deductDays: (() => {
+                const raw = (rejectedLeave as any).deductDays;
+                const n = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+                return Number.isFinite(n) ? n : 2;
+              })(),
             }
           : null,
       });
@@ -1074,20 +1188,21 @@ export class AttendanceService {
     const coordinates = raw.match(/^(-?\d+\.?\d*)\s*,\s*(-?\d+\.?\d*)$/);
     let distanceMeters: number | null = null;
 
-    if (coordinates) {
+    const fence = this.officeFence(employee?.company);
+    if (coordinates && fence) {
       distanceMeters = Math.round(
         this.calculateDistance(
           parseFloat(coordinates[1]),
           parseFloat(coordinates[2]),
-          this.OFFICE_LAT,
-          this.OFFICE_LNG,
+          fence.lat,
+          fence.lng,
         ),
       );
     }
 
     const atOffice =
       raw.toLowerCase() === 'office' ||
-      (distanceMeters !== null && distanceMeters <= this.MAX_DISTANCE_METERS);
+      (distanceMeters !== null && fence !== null && distanceMeters <= fence.radius);
 
     const away =
       distanceMeters === null
@@ -1267,16 +1382,19 @@ export class AttendanceService {
       : allEmployees;
     const employeeCount = totalEmployees.length || 1;
 
-    // Calculate Metrics
-    const presentCount = records.length;
-    const lateCount = records.filter(r => r.status === 'late').length;
-    const totalOvertime = records.reduce((sum, r) => sum + (r.overtime || 0), 0);
-    const totalWorkHours = records.reduce((sum, r) => sum + (r.workHours || 0), 0);
+    // Calculate Metrics. Postgres sends decimal columns as text, so convert before adding.
+    // Only days with a check-in count as attended (leave / absent rows are not presence).
+    const attended = records.filter(r => !!r.checkInTime);
+    const presentCount = attended.length;
+    const lateCount = attended.filter(r => r.status === 'late').length;
+    const totalOvertime = records.reduce((sum, r) => sum + (Number(r.overtime) || 0), 0);
 
-    // Assuming startDate/endDate covers a period of X working days
-    const start = new Date(startDate || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
-    const end = new Date(endDate || new Date());
-    const workingDays = Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) || 1;
+    // Working days in the window by the company calendar (weekly offs and holidays left out)
+    const today = this.getISTDateString();
+    const rangeEnd = String(endDate || today).slice(0, 10);
+    const rangeStart = String(startDate || addDays(rangeEnd, -29)).slice(0, 10);
+    const calendar = allEmployees[0]?.company || null;
+    const workingDays = Math.max(1, countWorkingDays(rangeStart, rangeEnd > today ? today : rangeEnd, calendar as any));
     const totalPossibleManDays = employeeCount * workingDays;
 
     const attendanceRate = Math.min(100, Math.round((presentCount / totalPossibleManDays) * 100));
@@ -1285,8 +1403,8 @@ export class AttendanceService {
 
     // Trends (Daily)
     const trendMap = new Map();
-    records.forEach(r => {
-      const date = r.date.toString();
+    attended.forEach(r => {
+      const date = toDateString(r.date);
       if (!trendMap.has(date)) {
         trendMap.set(date, { attendance: 0, late: 0, count: 0 });
       }
@@ -1299,12 +1417,13 @@ export class AttendanceService {
       date,
       attendance: Math.round((data.count / employeeCount) * 100),
       punctuality: Math.round(((data.count - data.late) / data.count) * 100),
-      productivity: Math.round(Math.random() * 20 + 75), // Mock productivity for now
+      // No productivity measure exists yet; null instead of a made-up number
+      productivity: null,
     })).sort((a, b) => a.date.localeCompare(b.date));
 
     // Department Stats
     const deptMap = new Map();
-    records.forEach(r => {
+    attended.forEach(r => {
       const deptName = r.employee?.department?.name || 'Unassigned';
       if (!deptMap.has(deptName)) {
         deptMap.set(deptName, { present: 0, late: 0, totalHours: 0 });
@@ -1312,7 +1431,7 @@ export class AttendanceService {
       const data = deptMap.get(deptName);
       data.present++;
       if (r.status === 'late') data.late++;
-      data.totalHours += (r.workHours || 0);
+      data.totalHours += (Number(r.workHours) || 0);
     });
 
     const departmentStats = Array.from(deptMap.entries()).map(([name, data]) => ({
@@ -1329,13 +1448,19 @@ export class AttendanceService {
       overtimeHours: Math.round(totalOvertime),
       trends,
       departmentStats,
-      complianceRate: 98.5, // Logic for policy compliance can be added later
-      atRiskCount: lateCount > 5 ? Math.floor(lateCount / 2) : 2, // Simple logic
-      improvementRate: 2.4,
+      // Share of attended days that were properly closed with a check-out
+      complianceRate: presentCount
+        ? Math.round((attended.filter(r => !!r.checkOutTime).length / presentCount) * 1000) / 10
+        : null,
+      // People late on 3 or more days in the window
+      atRiskCount: [...attended.filter(r => r.status === 'late').reduce((m, r) => m.set(r.employeeId, (m.get(r.employeeId) || 0) + 1), new Map<string, number>()).values()].filter(n => n >= 3).length,
+      // Not measured yet (needs a previous-period comparison)
+      improvementRate: null,
+      workingDays,
     };
   }
 
-  async update(id: string, data: any): Promise<Attendance> {
+  async update(id: string, data: any, actorUserId?: string): Promise<Attendance> {
     const attendance = await this.attendanceRepository.findOne({
       where: { id },
       relations: ['employee'],
@@ -1344,6 +1469,7 @@ export class AttendanceService {
     if (!attendance) {
       throw new NotFoundException('Attendance record not found');
     }
+    this.assertStatus(data?.status);
 
     // Detect changes for audit log
     const changes: string[] = [];
@@ -1389,8 +1515,8 @@ export class AttendanceService {
       attendance.notes = attendance.notes ? `${attendance.notes} | ${editNote}` : editNote;
     }
 
-    // Enforce note for check‑in changes
-    if (data.checkInTime && !data.notes) {
+    // Any change to the times or status needs a note
+    if (changes.length && !data.notes) {
       throw new BadRequestException('A note explaining the reason for change is required.');
     }
 
@@ -1405,10 +1531,14 @@ export class AttendanceService {
       attendance.overtime = overtime;
     }
 
-    return this.attendanceRepository.save(attendance);
+    const saved = await this.attendanceRepository.save(attendance);
+    if (changes.length) {
+      await this.tellEmployeeAboutEdit(attendance.employee, toDateString(attendance.date), changes.join(', '), actorUserId);
+    }
+    return saved;
   }
 
-  async revoke(employeeId: string): Promise<{ message: string }> {
+  async revoke(employeeId: string, actorUserId?: string): Promise<{ message: string }> {
     const today = this.getISTDateString();
 
     // Resolve employee first (handles userId vs employeeId)
@@ -1434,6 +1564,7 @@ export class AttendanceService {
 
     await this.outingRepository.delete({ attendanceId: attendance.id });
     await this.attendanceRepository.remove(attendance);
+    await this.tellEmployeeAboutEdit(emp, today, "today's check-in was removed, so you can check in again", actorUserId);
 
     return { message: 'Attendance record revoked successfully. You can now check in again.' };
   }
@@ -1442,15 +1573,19 @@ export class AttendanceService {
     waived: boolean,
     adminName: string,
     reason?: string,
+    actorUserId?: string,
   ): Promise<Attendance> {
-    const attendance = await this.attendanceRepository.findOne({ where: { id } });
+    const attendance = await this.attendanceRepository.findOne({ where: { id }, relations: ['employee'] });
     if (!attendance) {
       throw new NotFoundException('Attendance record not found');
     }
     attendance.lateDeductionWaived = waived;
     attendance.lateDeductionWaivedBy = waived ? adminName : null;
     attendance.lateDeductionWaivedReason = waived ? (reason || 'Waived by Admin') : null;
-    return this.attendanceRepository.save(attendance);
+    const saved = await this.attendanceRepository.save(attendance);
+    await this.tellEmployeeAboutEdit(attendance.employee, toDateString(attendance.date),
+      waived ? `the late / half-day deduction was waived by ${adminName}` : `the deduction waiver was removed by ${adminName}`, actorUserId);
+    return saved;
   }
 
   async waiveLateByDate(
@@ -1459,9 +1594,11 @@ export class AttendanceService {
     waived: boolean,
     adminName: string,
     reason?: string,
+    actorUserId?: string,
   ): Promise<Attendance> {
     const attendance = await this.attendanceRepository.findOne({
       where: { employeeId, date: date as any },
+      relations: ['employee'],
     });
     if (!attendance) {
       throw new NotFoundException('Attendance record not found for this date');
@@ -1469,7 +1606,10 @@ export class AttendanceService {
     attendance.lateDeductionWaived = waived;
     attendance.lateDeductionWaivedBy = waived ? adminName : null;
     attendance.lateDeductionWaivedReason = waived ? (reason || 'Waived by Admin') : null;
-    return this.attendanceRepository.save(attendance);
+    const saved = await this.attendanceRepository.save(attendance);
+    await this.tellEmployeeAboutEdit(attendance.employee, String(date).slice(0, 10),
+      waived ? `the late / half-day deduction was waived by ${adminName}` : `the deduction waiver was removed by ${adminName}`, actorUserId);
+    return saved;
   }
 
   async adminSaveDay(
@@ -1484,7 +1624,9 @@ export class AttendanceService {
       deleteRecord?: boolean;
     },
     adminName: string,
+    actorUserId?: string,
   ): Promise<Attendance | { success: boolean; message: string }> {
+    this.assertStatus(data?.status);
     // 1. Resolve employee (support both employeeId and userId)
     let employee = await this.employeeService.findOne(data.employeeId);
     if (!employee) {
@@ -1504,6 +1646,7 @@ export class AttendanceService {
       if (attendance) {
         await this.outingRepository.delete({ attendanceId: attendance.id });
         await this.attendanceRepository.remove(attendance);
+        await this.tellEmployeeAboutEdit(employee, dateStr, `the record was cleared by ${adminName}`, actorUserId);
       }
       return { success: true, message: 'Attendance record cleared' };
     }
@@ -1567,7 +1710,14 @@ export class AttendanceService {
       recordToSave.overtime = 0;
     }
 
-    return this.attendanceRepository.save(recordToSave);
+    const savedDay = await this.attendanceRepository.save(recordToSave);
+    const summary = [
+      savedDay.status && `status ${savedDay.status}`,
+      savedDay.checkInTime && `in ${savedDay.checkInTime}`,
+      savedDay.checkOutTime && `out ${savedDay.checkOutTime}`,
+    ].filter(Boolean).join(', ');
+    await this.tellEmployeeAboutEdit(employee, dateStr, `${attendance ? 'edited' : 'added'} by ${adminName}${summary ? ` (${summary})` : ''}`, actorUserId);
+    return savedDay;
   }
 
   // ── Mid-day outings ("Going Out" → "I'm Back") ───────────────────────────

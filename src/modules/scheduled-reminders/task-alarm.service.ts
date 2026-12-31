@@ -5,8 +5,40 @@ import { In, Repository } from 'typeorm';
 import { Task } from '../projects/entities/task.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 
-/** How often a still-open task is allowed to ring again. */
+/** How often a still-open task is allowed to ring again (first hour overdue). */
 const INTERVAL_MS = 2 * 60 * 1000;
+
+/**
+ * Back-off: overdue under 1 hour rings every 2 minutes, under a day every
+ * 15 minutes, after that every hour. After STOP_AFTER_DAYS overdue it stops
+ * ringing (the task stays overdue in the app and the daily reminder).
+ */
+const BACKOFF: Array<{ overdueUnderMs: number; everyMs: number }> = [
+  { overdueUnderMs: 60 * 60 * 1000, everyMs: INTERVAL_MS },
+  { overdueUnderMs: 24 * 60 * 60 * 1000, everyMs: 15 * 60 * 1000 },
+];
+const LATE_INTERVAL_MS = 60 * 60 * 1000;
+const STOP_AFTER_DAYS = 7;
+
+/** No ringing between 22:00 and 08:00 India time. */
+const QUIET_START_HOUR = 22;
+const QUIET_END_HOUR = 8;
+
+function istHourNow(): number {
+  return new Date(Date.now() + 330 * 60 * 1000).getUTCHours();
+}
+
+export function inQuietHours(): boolean {
+  const h = istHourNow();
+  return h >= QUIET_START_HOUR || h < QUIET_END_HOUR;
+}
+
+/** How long this task waits between rings, by how overdue it is. */
+function ringInterval(deadline: Date | string, now = Date.now()): number {
+  const late = now - new Date(deadline).getTime();
+  for (const step of BACKOFF) if (late < step.overdueUnderMs) return step.everyMs;
+  return LATE_INTERVAL_MS;
+}
 
 /** Statuses that mean the work is finished, including words older clients save. */
 const FINISHED = [
@@ -49,21 +81,24 @@ export class TaskAlarmService {
     }
     this.tickingSince = Date.now();
     try {
-      const cutoff = new Date(Date.now() - INTERVAL_MS);
-      const dueRows = await this.taskRepo
-        .createQueryBuilder('task')
-        .innerJoin('task.assignee', 'assignee')
-        .select('assignee.userId', 'userId')
-        .where('task.deadline IS NOT NULL')
-        .andWhere('task.deadline <= :now', { now: new Date() })
-        .andWhere('LOWER(task.status) NOT IN (:...done)', { done: FINISHED })
-        .andWhere('(assignee.isDeleted = false OR assignee.isDeleted IS NULL)')
-        .andWhere("LOWER(COALESCE(assignee.status, 'active')) = 'active'")
-        .andWhere('assignee.userId IS NOT NULL')
-        .andWhere('(task.lastReminderAt IS NULL OR task.lastReminderAt <= :cutoff)', { cutoff })
-        .orderBy('task.lastReminderAt', 'ASC')
-        .limit(200)
-        .getRawMany();
+      // Quiet hours: ring nobody (the stale pass below stops open alarms).
+      const dueRows = inQuietHours()
+        ? []
+        : await this.taskRepo
+            .createQueryBuilder('task')
+            .innerJoin('task.assignee', 'assignee')
+            .select('assignee.userId', 'userId')
+            .where('task.deadline IS NOT NULL')
+            .andWhere('task.deadline <= :now', { now: new Date() })
+            .andWhere('task.deadline >= :oldest', { oldest: this.oldest() })
+            .andWhere('LOWER(task.status) NOT IN (:...done)', { done: FINISHED })
+            .andWhere('(assignee.isDeleted = false OR assignee.isDeleted IS NULL)')
+            .andWhere("LOWER(COALESCE(assignee.status, 'active')) = 'active'")
+            .andWhere('assignee.userId IS NOT NULL')
+            .andWhere(this.readySql(), this.readyParams())
+            .orderBy('task.lastReminderAt', 'ASC')
+            .limit(200)
+            .getRawMany();
 
       const dueUsers: string[] = [];
       const seen = new Set<string>();
@@ -87,13 +122,25 @@ export class TaskAlarmService {
         .distinct(true)
         .limit(40)
         .getRawMany();
+      const staleIds = [...new Set(staleRows.map((r) => this.userIdOf(r)).filter((id): id is string => !!id))];
+
+      // One query for which of them still have something due (was one per person).
+      const stillDue = new Set<string>();
+      if (staleIds.length && !inQuietHours()) {
+        const dueNow = await this.dueQuery()
+          .select('assignee.userId', 'userId')
+          .andWhere('assignee.userId IN (:...staleIds)', { staleIds })
+          .distinct(true)
+          .getRawMany();
+        for (const r of dueNow) {
+          const id = this.userIdOf(r);
+          if (id) stillDue.add(id);
+        }
+      }
 
       let stopped = 0;
-      for (const row of staleRows) {
-        const userId = this.userIdOf(row);
-        if (!userId) continue;
-        const due = await this.dueTasks(userId);
-        if (due.length) continue;
+      for (const userId of staleIds) {
+        if (stillDue.has(userId)) continue;
         if (await this.stopUser(userId)) stopped++;
       }
 
@@ -138,9 +185,11 @@ export class TaskAlarmService {
       return false;
     }
 
-    const cutoff = Date.now() - INTERVAL_MS;
+    const now = Date.now();
     const dueForPing = tasks.some(
-      (task) => !task.lastReminderAt || new Date(task.lastReminderAt).getTime() <= cutoff,
+      (task) =>
+        !task.lastReminderAt ||
+        new Date(task.lastReminderAt).getTime() <= now - ringInterval(task.deadline, now),
     );
     if (!force && !dueForPing) return false;
 
@@ -158,9 +207,7 @@ export class TaskAlarmService {
         .update(Task)
         .set({ lastReminderAt: new Date(), reminderUserId: userId })
         .where('id IN (:...ids)', { ids })
-        .andWhere('(lastReminderAt IS NULL OR lastReminderAt <= :cutoff)', {
-          cutoff: new Date(cutoff),
-        })
+        .andWhere(this.readySql(''), this.readyParams())
         .execute();
       if (!claim.affected) return false;
     } else {
@@ -185,16 +232,49 @@ export class TaskAlarmService {
     return true;
   }
 
-  private async dueTasks(userId: string): Promise<Task[]> {
+  /** Overdue longer than this no longer rings. */
+  private oldest(): Date {
+    return new Date(Date.now() - STOP_AFTER_DAYS * 86400000);
+  }
+
+  /** Tasks that should be ringing now: overdue, unfinished, not too old. */
+  private dueQuery() {
     return this.taskRepo
       .createQueryBuilder('task')
       .innerJoin('task.assignee', 'assignee')
-      .where('assignee.userId = :userId', { userId })
-      .andWhere('(assignee.isDeleted = false OR assignee.isDeleted IS NULL)')
+      .where('(assignee.isDeleted = false OR assignee.isDeleted IS NULL)')
       .andWhere("LOWER(COALESCE(assignee.status, 'active')) = 'active'")
       .andWhere('task.deadline IS NOT NULL')
       .andWhere('task.deadline <= :now', { now: new Date() })
-      .andWhere('LOWER(task.status) NOT IN (:...done)', { done: FINISHED })
+      .andWhere('task.deadline >= :oldest', { oldest: this.oldest() })
+      .andWhere('LOWER(task.status) NOT IN (:...done)', { done: FINISHED });
+  }
+
+  /** SQL: this task's back-off wait has passed. `alias` '' for a bare UPDATE. */
+  private readySql(alias = 'task'): string {
+    const col = (c: string) => (alias ? `${alias}.${c}` : `"${c}"`);
+    return `(${col('lastReminderAt')} IS NULL OR ${col('lastReminderAt')} <= CASE
+      WHEN ${col('deadline')} > :late1 THEN :wait1
+      WHEN ${col('deadline')} > :late2 THEN :wait2
+      ELSE :wait3 END)`;
+  }
+
+  private readyParams() {
+    const now = Date.now();
+    return {
+      late1: new Date(now - BACKOFF[0].overdueUnderMs),
+      wait1: new Date(now - BACKOFF[0].everyMs),
+      late2: new Date(now - BACKOFF[1].overdueUnderMs),
+      wait2: new Date(now - BACKOFF[1].everyMs),
+      wait3: new Date(now - LATE_INTERVAL_MS),
+    };
+  }
+
+  private async dueTasks(userId: string): Promise<Task[]> {
+    // Quiet hours: nothing rings, and the phone's summary says the same.
+    if (inQuietHours()) return [];
+    return this.dueQuery()
+      .andWhere('assignee.userId = :userId', { userId })
       .orderBy('task.deadline', 'ASC')
       .addOrderBy('task.createdAt', 'ASC')
       .getMany();

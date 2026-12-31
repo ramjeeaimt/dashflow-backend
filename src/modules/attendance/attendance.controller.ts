@@ -61,8 +61,10 @@ export class AttendanceController {
   @Post('check-in')
   @CheckAbilities({ action: Action.Create, subject: 'attendance' })
   async checkIn(@Body() checkInDto: CheckInDto, @Request() req: any) {
-    checkInDto.employeeId = (await this.hr.editableEmployee(req.user, checkInDto.employeeId, 'attendance')).id;
-    return this.attendanceService.checkIn(checkInDto);
+    const employee = await this.hr.editableEmployee(req.user, checkInDto.employeeId, 'attendance');
+    checkInDto.employeeId = employee.id;
+    // Punching for yourself is geofenced; a manager recording someone else's check-in is not.
+    return this.attendanceService.checkIn(checkInDto, { enforceGeofence: employee.userId === req.user?.id });
   }
 
   @Post('bulk-check-in')
@@ -186,7 +188,7 @@ export class AttendanceController {
     this.assertManager(req.user);
     await this.assertMayEditRecord(req.user, id);
     const adminName = this.actor(req);
-    return this.attendanceService.toggleLateDeductionWaived(id, body.waived, adminName, body.reason);
+    return this.attendanceService.toggleLateDeductionWaived(id, body.waived, adminName, body.reason, req.user?.id);
   }
 
   @Post('waive-late-by-date')
@@ -204,6 +206,7 @@ export class AttendanceController {
       body.waived,
       adminName,
       body.reason,
+      req.user?.id,
     );
   }
 
@@ -225,7 +228,7 @@ export class AttendanceController {
   ) {
     this.assertManager(req.user);
     const employee = await this.hr.editableEmployee(req.user, body.employeeId, 'attendance');
-    return this.attendanceService.adminSaveDay({ ...body, employeeId: employee.id }, this.actor(req));
+    return this.attendanceService.adminSaveDay({ ...body, employeeId: employee.id }, this.actor(req), req.user?.id);
   }
 
   @Patch(':id')
@@ -233,7 +236,7 @@ export class AttendanceController {
   async update(@Param('id') id: string, @Body() data: any, @Request() req: any) {
     this.assertManager(req.user);
     await this.assertMayEditRecord(req.user, id);
-    return this.attendanceService.update(id, data);
+    return this.attendanceService.update(id, data, req.user?.id);
   }
 
   @Post('revoke/:employeeId')
@@ -241,6 +244,6 @@ export class AttendanceController {
   async revoke(@Param('employeeId') employeeId: string, @Request() req: any) {
     this.assertManager(req.user);
     const employee = await this.hr.editableEmployee(req.user, employeeId, 'attendance');
-    return this.attendanceService.revoke(employee.id);
+    return this.attendanceService.revoke(employee.id, req.user?.id);
   }
 }

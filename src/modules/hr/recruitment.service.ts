@@ -7,6 +7,7 @@ import { Job } from '../jobs/entities/job.entity';
 import { EmployeeService } from '../employees/employee.service';
 import { Interview, InterviewFeedback, JobOffer } from './hr.entities';
 import { HrContext, employeeName } from './hr.common';
+import { isCompanyAdmin } from '../../common/platform';
 import {
   CandidateDto,
   CandidateStatusDto,
@@ -240,9 +241,10 @@ export class RecruitmentService {
     const app = await this.application(dto.applicationId, companyId);
     const open = await this.offers.findOne({ where: { applicationId: app.id, companyId, status: In(['pending_approval', 'approved', 'sent', 'accepted']) } });
     if (open) throw new ConflictException('This candidate already has an open offer');
-    const row = await this.offers.save(this.offers.create({ ...dto, companyId, createdByName: this.ctx.actorName(user) }));
+    const row = await this.offers.save(this.offers.create({ ...dto, companyId, createdByName: this.ctx.actorName(user), createdById: user?.id || null }));
+    // No pay figure: this reaches every admin's phone.
     await this.ctx.notifyHr(companyId, 'Offer waiting for approval',
-      `${this.ctx.actorName(user)} drafted an offer for ${app.fullName}: ${dto.designation}, ₹${dto.annualCtc.toLocaleString('en-IN')} a year.`,
+      `${this.ctx.actorName(user)} drafted an offer for ${app.fullName}: ${dto.designation}. Open Hiring to review it.`,
       { type: 'OFFER', id: row.id });
     return row;
   }
@@ -256,12 +258,26 @@ export class RecruitmentService {
     if (!allowed.includes(dto.status)) {
       throw new BadRequestException(`An offer that is ${row.status.replace('_', ' ')} cannot be marked ${dto.status}`);
     }
+    const deciding = dto.status === 'approved' || dto.status === 'rejected';
+    // A second person approves: the drafter may not, unless the company allows
+    // it or they are the company admin (one-person HR teams are not stuck).
+    if (dto.status === 'approved' && row.createdById && row.createdById === user?.id && !isCompanyAdmin(user)) {
+      const settings = await this.ctx.settings(row.companyId);
+      if (!settings.offerCreatorMayApprove) {
+        throw new ForbiddenException('You drafted this offer. Someone else in HR, or an admin, must approve it.');
+      }
+    }
     row.status = dto.status;
-    if (dto.status === 'approved' || dto.status === 'rejected') {
+    if (deciding) {
       row.approvedByName = this.ctx.actorName(user);
       row.approvedAt = new Date();
     }
     await this.offers.save(row);
+    if (deciding && row.createdById && row.createdById !== user?.id) {
+      await this.ctx.notifyUsers(row.companyId, [row.createdById], `Offer ${dto.status}`,
+        `${this.ctx.actorName(user)} ${dto.status} the ${row.designation} offer you drafted.`,
+        { type: 'OFFER', id: row.id }, 'push');
+    }
     if (dto.status === 'accepted') {
       const app = await this.application(row.applicationId, row.companyId);
       app.status = 'SELECTED';
@@ -279,6 +295,23 @@ export class RecruitmentService {
     if (offer.status !== 'accepted') throw new BadRequestException('Only an accepted offer can be turned into an employee');
     if (offer.employeeId) throw new ConflictException('This candidate is already an employee');
     const app = await this.application(offer.applicationId, offer.companyId);
+    const designationId = dto.designationId || undefined;
+    const departmentId = dto.departmentId || offer.departmentId || undefined;
+    // Both must be this company's (EmployeeService.create checks again).
+    await this.employeeService.assertOwnTeamAndTitle(offer.companyId, departmentId, designationId);
+    // A retry after a half-finished convert: the employee already exists, so link it.
+    const earlier = await this.ctx.employees
+      .createQueryBuilder('e')
+      .innerJoin('e.user', 'u')
+      .where('e.companyId = :cid', { cid: offer.companyId })
+      .andWhere('LOWER(u.email) = :email', { email: String(app.email || '').toLowerCase() })
+      .andWhere('e.isDeleted = false')
+      .getOne();
+    if (earlier) {
+      offer.employeeId = earlier.id;
+      await this.offers.save(offer);
+      return { employeeId: earlier.id, offer, alreadyExisted: true };
+    }
     const [firstName, ...rest] = String(app.fullName || 'New').trim().split(/\s+/);
     const employee = await this.employeeService.create({
       email: app.email,
@@ -290,8 +323,8 @@ export class RecruitmentService {
       employeeCode: dto.employeeCode,
       hireDate: offer.joiningDate as any,
       salary: String(Math.round(offer.annualCtc / 12)),
-      designationId: dto.designationId || undefined,
-      departmentId: dto.departmentId || offer.departmentId || undefined,
+      designationId,
+      departmentId,
       role: 'Employee',
     } as any);
     if (dto.reportingManagerId) {

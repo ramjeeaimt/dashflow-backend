@@ -131,6 +131,30 @@ export interface TaxResult {
   annualTax: number;
 }
 
+/** Surcharge bands on income tax: [taxable above, rate]. The new regime stops at 25%. */
+const SURCHARGE_BANDS: Array<[number, number]> = [
+  [50000000, 0.37],
+  [20000000, 0.25],
+  [10000000, 0.15],
+  [5000000, 0.1],
+];
+
+/**
+ * Tax plus surcharge, with marginal relief: above a band, the extra tax and
+ * surcharge may not exceed the extra income over that band.
+ */
+function withSurcharge(taxable: number, tax: number, slabs: Slab[], regime: 'new' | 'old'): number {
+  const bands = SURCHARGE_BANDS.map(([at, rate]) => [at, regime === 'new' ? Math.min(rate, 0.25) : rate] as [number, number]);
+  const band = bands.find(([at]) => taxable > at);
+  if (!band || tax <= 0) return tax;
+  const [at, rate] = band;
+  const full = tax * (1 + rate);
+  // Tax (with the lower band's surcharge) on income exactly at the band edge.
+  const lower = bands.find(([edge]) => at > edge);
+  const atEdge = slabTax(at, slabs) * (1 + (lower ? lower[1] : 0));
+  return Math.min(full, atEdge + (taxable - at));
+}
+
 /**
  * Yearly income tax for salary income only.
  * new regime: ₹75,000 standard deduction, rebate up to ₹12 lakh taxable (with marginal relief).
@@ -149,7 +173,7 @@ export function annualTax(
     let rebate = 0;
     if (taxable <= 1200000) rebate = tax;
     else if (tax > taxable - 1200000) rebate = tax - (taxable - 1200000); // marginal relief
-    const after = Math.max(0, tax - rebate);
+    const after = withSurcharge(taxable, Math.max(0, tax - rebate), NEW_SLABS, 'new');
     const cess = after * 0.04;
     return { regime, annualGross, standardDeduction, hraExemption: 0, chapterVIA: 0, taxable, tax: r0(tax), rebate: r0(rebate), cess: r0(cess), annualTax: r0(after + cess) };
   }
@@ -158,16 +182,20 @@ export function annualTax(
   const hraExemption = rent > 0
     ? Math.max(0, Math.min(opts.annualHra, rent - 0.1 * opts.annualBasic, (decl.metroCity ? 0.5 : 0.4) * opts.annualBasic))
     : 0;
-  const chapterVIA =
+  const beforeDonations =
     Math.min(150000, decl.s80C + opts.annualPf) +
     Math.min(75000, decl.s80D) +
     Math.min(50000, decl.s80CCD1B) +
     Math.min(200000, decl.s24B) +
-    decl.s80E + decl.s80G + decl.other;
+    decl.s80E + decl.other;
+  // 80G: donations count up to 10% of the income left after the other deductions
+  // (the common "with limit" rule). HR should verify the amount and the "other" lines.
+  const s80GLimit = 0.1 * Math.max(0, annualGross - standardDeduction - hraExemption - beforeDonations);
+  const chapterVIA = beforeDonations + Math.min(decl.s80G, s80GLimit);
   const taxable = Math.max(0, annualGross - standardDeduction - hraExemption - chapterVIA);
   const tax = slabTax(taxable, OLD_SLABS);
   const rebate = taxable <= 500000 ? Math.min(tax, 12500) : 0;
-  const after = Math.max(0, tax - rebate);
+  const after = withSurcharge(taxable, Math.max(0, tax - rebate), OLD_SLABS, 'old');
   const cess = after * 0.04;
   return { regime, annualGross, standardDeduction, hraExemption: r0(hraExemption), chapterVIA: r0(chapterVIA), taxable: r0(taxable), tax: r0(tax), rebate: r0(rebate), cess: r0(cess), annualTax: r0(after + cess) };
 }

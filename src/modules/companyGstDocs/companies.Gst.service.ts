@@ -1,8 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, InternalServerErrorException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CompanyGst } from './company.Gst.entity';
-import { CompanyDocsDto } from './dto/comanyGst.dto';
+import { CompanyDocsDto } from './dto/companyGst.dto';
 
 @Injectable()
 export class CompaniesGstService {
@@ -31,7 +31,7 @@ export class CompaniesGstService {
     try {
       return await this.companyRepository.save(company);
     } catch (error) {
-      throw new Error('Database operation failed: ' + error.message);
+      throw new InternalServerErrorException('Could not save the tax and bank details.');
     }
   }
 }

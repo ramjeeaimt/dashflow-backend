@@ -39,7 +39,9 @@ export class Leave {
   @Column()
   reason: string;
 
-  @Column({ default: 'pending' }) // pending, approved, rejected
+  // PENDING, APPROVED, REJECTED (upper case; older rows were made upper case by
+  // migrations/2027-01-01-group3-attendance-leave.sql)
+  @Column({ default: 'PENDING' })
   status: string;
 
   @Column()

@@ -30,10 +30,21 @@ export class AccessControlService {
     return role;
   }
 
+  /** The only role fields a request may set (never id, company or users). */
+  private roleFields(data: any): Partial<Role> {
+    const out: Partial<Role> = {};
+    if (typeof data?.name === 'string') out.name = data.name.trim();
+    if (data?.description === null || typeof data?.description === 'string') out.description = data.description;
+    if (typeof data?.isAdmin === 'boolean') out.isAdmin = data.isAdmin;
+    return out;
+  }
+
   async createRole(data: any) {
-    const { permissionIds, companyId, ...roleData } = data;
+    // Never take an id from the request: save() would then overwrite that
+    // role, which may belong to another company or be shared.
+    const { permissionIds, companyId } = data || {};
     const role = new Role();
-    Object.assign(role, roleData);
+    Object.assign(role, this.roleFields(data));
 
     if (companyId) {
       role.company = { id: companyId } as any;
@@ -49,10 +60,10 @@ export class AccessControlService {
   }
 
   async updateRole(id: string, data: any) {
-    const { permissionIds, ...roleData } = data;
+    const { permissionIds } = data || {};
     const role = await this.findOneRole(id);
 
-    Object.assign(role, roleData);
+    Object.assign(role, this.roleFields(data));
 
     if (permissionIds) {
       role.permissions = await this.permissionRepository.find({
@@ -113,7 +124,7 @@ export class AccessControlService {
   async seedDefaultRolesForCompany(companyId: string) {
     const defaultRoles = [
       { name: 'Admin', description: 'Full system access', permissions: 'manage:all' },
-      { name: 'Manager', description: 'Department management', permissions: 'manage:employee,manage:attendance,read:payroll' },
+      { name: 'Manager', description: 'Department management', permissions: 'manage:employee,manage:attendance,read:payroll,read:client,create:client,update:client' },
       { name: 'Employee', description: 'Standard user access', permissions: 'read:employee,read:attendance' },
     ];
 
@@ -129,14 +140,17 @@ export class AccessControlService {
         role.name = roleInfo.name;
         role.description = roleInfo.description;
         role.company = { id: companyId } as any;
+        role.isAdmin = roleInfo.name === 'Admin';
 
         // Assign permissions based on roleInfo (simplification: assign all for Admin, some for others)
         if (roleInfo.name === 'Admin') {
           role.permissions = allPermissions;
         } else if (roleInfo.name === 'Manager') {
+          // Managers also work with clients and invoices (no delete); the
+          // Employee role gets no client access. Admins can change it per role.
           role.permissions = allPermissions.filter(p => 
             ['read', 'update', 'create'].includes(p.action) && 
-            ['employee', 'attendance', 'leave', 'task'].includes(p.resource)
+            ['employee', 'attendance', 'leave', 'task', 'client'].includes(p.resource)
           );
         } else {
           role.permissions = allPermissions.filter(p => 

@@ -21,6 +21,14 @@ export class Role {
   @Column({ nullable: true })
   description: string;
 
+  /**
+   * Holders are admins of this role's company (full access), whatever the
+   * role is called. Roles named "Admin" still count without it (older data).
+   * Only a company admin may tick it; never on global or Super Admin roles.
+   */
+  @Column({ default: false })
+  isAdmin: boolean;
+
   @ManyToOne(() => Company, { nullable: true })
   company: Company; // Null means global role (e.g., Super Admin)
 

@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsString,
   IsEmail,
@@ -226,6 +227,21 @@ export class UpdateEmployeeDto {
   @IsString()
   @IsOptional()
   endTime?: string;
+
+  @IsString()
+  @IsOptional()
+  checkInTime?: string;
+
+  /** Login email. Checked by assertMayGrant (an admin's) and in update (free, not shared with another company). */
+  @Transform(({ value }) => (typeof value === 'string' && !value.trim() ? undefined : value))
+  @IsEmail()
+  @IsOptional()
+  email?: string;
+
+  @Transform(({ value }) => (typeof value === 'string' && !value.trim() ? undefined : value))
+  @IsString()
+  @IsOptional()
+  phone?: string;
 
   @IsArray()
   @IsOptional()

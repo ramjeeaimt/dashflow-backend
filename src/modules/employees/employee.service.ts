@@ -1,5 +1,6 @@
+import { randomBytes } from 'crypto';
 import { planOf } from '../../common/plans';
-import { isCompanyAdmin, isPlatformEmail } from '../../common/platform';
+import { companyIdOf, isAdminRole, isCeoOrFounder, isCompanyAdmin, isPlatformEmail } from '../../common/platform';
 import { BadRequestException, Injectable, ConflictException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -9,7 +10,38 @@ import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
 import { UserService } from '../users/user.service';
 
 import { Company } from '../companies/company.entity';
+import { EmployeePrivateDetails, HrSettings } from '../hr/hr.entities';
+import { Department } from '../departments/department.entity';
+import { Designation } from '../designations/designation.entity';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+
+/**
+ * Roles only a company admin may hand out: they approve pay, run HR or carry
+ * company-wide "manage" rights.
+ */
+const ADMIN_ONLY_ROLE_NAMES = [
+  'admin', 'super admin', 'ceo', 'founder', 'ceo & founder', 'co-founder', 'cofounder',
+  'hr', 'hr manager', 'hr admin', 'finance', 'finance manager', 'cfo', 'owner',
+];
+
+/** Employee statuses the app knows (compared without case, spaces, - or _). */
+const KNOWN_STATUSES = [
+  'active', 'pending', 'probation', 'onleave', 'noticeperiod', 'suspended',
+  'inactive', 'terminated', 'resigned', 'left',
+];
+/** Statuses that mean the person no longer works here: their login ends. */
+const EXITED_STATUSES = ['inactive', 'terminated', 'resigned', 'left'];
+const statusKey = (s?: string | null) => String(s || '').toLowerCase().replace(/[-_\s]/g, '');
+
+export function isAdminOnlyRole(role: { name?: string; isAdmin?: boolean; permissions?: { action?: string; resource?: string }[] }) {
+  const name = String(role?.name || '').trim().toLowerCase();
+  if (ADMIN_ONLY_ROLE_NAMES.includes(name)) return true;
+  // A role with the "Admin role" tick makes its holder a company admin.
+  if (role?.isAdmin === true) return true;
+  return (role?.permissions || []).some(
+    (p) => String(p?.action || '').toLowerCase() === 'manage' || String(p?.resource || '').toLowerCase() === 'all',
+  );
+}
 
 @Injectable()
 export class EmployeeService {
@@ -18,6 +50,8 @@ export class EmployeeService {
     private employeeRepository: Repository<Employee>,
     @InjectRepository(Company)
     private companyRepository: Repository<Company>,
+    @InjectRepository(HrSettings)
+    private hrSettingsRepository: Repository<HrSettings>,
     private userService: UserService,
     private eventEmitter: EventEmitter2,
   ) { }
@@ -74,6 +108,8 @@ export class EmployeeService {
     }
 
     let userObj: any = null;
+    // Password to put in the welcome email: only for a login made here.
+    let welcomePassword: string | undefined;
 
     if (!userId && createEmployeeDto.email) {
       userObj = await this.userService.findByEmail(createEmployeeDto.email);
@@ -99,7 +135,7 @@ export class EmployeeService {
         }
         userObj = await this.userService.create({
           email: createEmployeeDto.email,
-          password: createEmployeeDto.password || 'welcome123',
+          password: (welcomePassword = createEmployeeDto.password || randomBytes(9).toString('base64url')),
           firstName: createEmployeeDto.firstName,
           lastName: createEmployeeDto.lastName,
           phone: createEmployeeDto.phone,
@@ -150,11 +186,13 @@ export class EmployeeService {
       await this.userService.saveUser(userObj);
     } else if (!hasRoles && !hasPerms) {
       // Default to Employee role if no roles/permissions provided
-      await this.userService.assignRole(userId, 'Employee');
+      await this.userService.assignRole(userId, 'Employee', dto.companyId || null);
     }
 
     if (dto.departmentId === '') (dto as any).departmentId = null;
     if (dto.designationId === '') (dto as any).designationId = null;
+    if (dto.status !== undefined) (dto as any).status = this.checkedStatus(dto.status);
+    await this.assertOwnTeamAndTitle(dto.companyId, dto.departmentId, dto.designationId);
 
     const employee = this.employeeRepository.create({
       ...dto,
@@ -174,7 +212,7 @@ export class EmployeeService {
         lastName: createEmployeeDto.lastName,
         companyId: savedEmployee.companyId,
         companyName: company?.name || 'Difmo',
-        password: createEmployeeDto.password,
+        password: welcomePassword,
       });
     } catch (err) {
       console.error('[EmployeeService] Failed to emit employee.created event:', err.message);
@@ -198,6 +236,24 @@ export class EmployeeService {
       .getCount();
   }
 
+  /**
+   * Package limit on active people, checked when someone is made active again
+   * (create checks it the same way for new people).
+   */
+  private async assertSeatFree(companyId: string | null | undefined): Promise<void> {
+    if (!companyId) return;
+    const company = await this.companyRepository.findOne({ where: { id: companyId } });
+    if (!company) return;
+    const plan = planOf((company as any).plan);
+    if (plan.maxEmployees == null) return;
+    const active = await this.countActiveByCompany(company.id);
+    if (active >= plan.maxEmployees) {
+      throw new ForbiddenException(
+        `The ${plan.name} package allows up to ${plan.maxEmployees} active employees. Upgrade the package on the Subscription page to make this person active again.`,
+      );
+    }
+  }
+
   // Count former/inactive employees
   async countFormerByCompany(companyId: string): Promise<number> {
     const total = await this.countByCompany(companyId);
@@ -205,58 +261,98 @@ export class EmployeeService {
     return Math.max(0, total - active);
   }
 
+  /**
+   * Only an admin may end or change the status of an admin's record, and
+   * nobody changes their own (that would lock them out, or back in).
+   */
+  async assertMayChangeStatus(actor: any, target: Employee): Promise<void> {
+    if (isCompanyAdmin(actor)) {
+      if (target.userId && target.userId === actor?.id) {
+        throw new ForbiddenException('You cannot change the status of your own record.');
+      }
+      return;
+    }
+    if (target.userId && target.userId === actor?.id) {
+      throw new ForbiddenException('You cannot change the status of your own record.');
+    }
+    const targetUser = target.userId ? await this.userService.findById(target.userId) : null;
+    if (targetUser && isCompanyAdmin(targetUser)) {
+      throw new ForbiddenException("Only an admin can change an admin's status or remove them.");
+    }
+  }
+
+  /** The next unused code with this prefix in the company, e.g. INV-1001. */
+  async nextFreeCode(companyId: string, prefix: string): Promise<string> {
+    const rows = await this.employeeRepository
+      .createQueryBuilder('e')
+      .select('e.employeeCode', 'code')
+      .where('e.companyId = :companyId', { companyId })
+      .andWhere('e.employeeCode LIKE :p', { p: `${prefix}%` })
+      .getRawMany();
+    const used = rows.map((r) => Number(String(r.code).slice(prefix.length))).filter((n) => Number.isFinite(n));
+    return `${prefix}${Math.max(1000, ...used) + 1}`;
+  }
+
+  /** Personal email from the HR private details, if any. */
+  async personalEmailOf(employeeId: string): Promise<string | null> {
+    const row = await this.employeeRepository.manager.findOne(EmployeePrivateDetails, { where: { employeeId } });
+    return (row as any)?.personalEmail || null;
+  }
+
+  /** A status the app knows, or a clear error. Keeps the spelling it was sent in. */
+  checkedStatus(status: any): string {
+    const value = String(status ?? '').trim();
+    if (!KNOWN_STATUSES.includes(statusKey(value))) {
+      throw new BadRequestException(`Unknown status "${value}". Use one of: active, probation, on leave, notice period, suspended, inactive, terminated, resigned, left.`);
+    }
+    return value;
+  }
+
+  /** The department and designation must be the same company's. */
+  async assertOwnTeamAndTitle(companyId?: string | null, departmentId?: string | null, designationId?: string | null) {
+    const manager = this.employeeRepository.manager;
+    if (departmentId) {
+      const dep = await manager.findOne(Department, { where: { id: departmentId } });
+      if (!dep || (dep.companyId && dep.companyId !== companyId)) throw new BadRequestException('Department not found in this company');
+    }
+    if (designationId) {
+      const des = await manager.findOne(Designation, { where: { id: designationId } });
+      if (!des || (des.companyId && des.companyId !== companyId)) throw new BadRequestException('Designation not found in this company');
+    }
+  }
+
   async findAll(filters?: any): Promise<Employee[]> {
-    console.log(
-      '[EmployeeService] findAll called with filters:',
-      JSON.stringify(filters),
-    );
-
-    // const query = this.employeeRepository
-    //   .createQueryBuilder('employee')
-    //   .leftJoinAndSelect('employee.user', 'user')
-    //   .leftJoinAndSelect('user.roles', 'roles')
-    //   .leftJoinAndSelect('employee.company', 'company')
-    //   .leftJoinAndSelect('employee.department', 'department')
-    //   .leftJoinAndSelect('employee.designation', 'designation');
-
-    // ... rest of filters
-
     const query = this.employeeRepository
       .createQueryBuilder('employee')
       .where('employee.isDeleted = :isDeleted', { isDeleted: false })
       .leftJoinAndSelect('employee.user', 'user')
       .leftJoinAndSelect('user.roles', 'roles')
       .leftJoinAndSelect('user.permissions', 'permissions')
-      .leftJoinAndSelect('roles.permissions', 'rolePermissions')
       .leftJoinAndSelect('employee.company', 'company')
       .leftJoinAndSelect('employee.department', 'department')
       .leftJoinAndSelect('employee.designation', 'designation')
       .leftJoinAndSelect('employee.leaves', 'leaves', "leaves.status = 'APPROVED' AND leaves.startDate <= :today AND leaves.endDate >= :today", { today: new Date(new Date().getTime() + (5.5 * 60 * 60 * 1000)).toISOString().split('T')[0] });
+
+    // Each role's full permission list multiplies the rows; only on request.
+    if (['1', 'true', true].includes(filters?.withPermissions)) {
+      query.leftJoinAndSelect('roles.permissions', 'rolePermissions');
+    }
 
     const includeInactive =
       filters?.includeInactive === true ||
       filters?.includeInactive === 'true' ||
       filters?.includeInactive === '1';
     if (filters?.companyId) {
-      console.log(
-        '[EmployeeService] Filtering by companyId:',
-        filters.companyId,
-      );
       query.andWhere('employee.companyId = :companyId', {
         companyId: filters.companyId,
       });
     }
 
     if (filters?.userId) {
-      console.log('[EmployeeService] Filtering by userId:', filters.userId);
       query.andWhere('employee.userId = :userId', { userId: filters.userId });
     }
 
     if (filters?.department) {
-      console.log(
-        '[EmployeeService] Filtering by department:',
-        filters.department,
-      );
       query.andWhere('employee.departmentId = :departmentId', {
         departmentId: filters.department,
       });
@@ -267,7 +363,6 @@ export class EmployeeService {
     // A direct userId lookup still returns that person.
     const normalizedStatus = requestedStatus.replace(/[-_\s]/g, '');
     if (requestedStatus && requestedStatus !== 'all') {
-      console.log('[EmployeeService] Filtering by status (Case-Insensitive):', filters.status);
       query.andWhere(
         "REPLACE(REPLACE(REPLACE(LOWER(employee.status), '-', ''), '_', ''), ' ', '') = :status",
         { status: normalizedStatus },
@@ -281,7 +376,6 @@ export class EmployeeService {
     }
 
     if (filters?.excludeInterns === 'true' || filters?.excludeInterns === true) {
-      console.log('[EmployeeService] Excluding interns');
       query.andWhere(
         '(employee.employmentType IS NULL OR LOWER(employee.employmentType) != :internType) AND (designation.id IS NULL OR LOWER(designation.name) NOT LIKE :internLike)',
         { internType: 'intern', internLike: '%intern%' }
@@ -289,37 +383,26 @@ export class EmployeeService {
     }
 
     if (filters?.employmentType) {
-      console.log(
-        '[EmployeeService] Filtering by employmentType:',
-        filters.employmentType,
-      );
       query.andWhere('employee.employmentType = :employmentType', {
         employmentType: filters.employmentType,
       });
     }
 
     if (filters?.branch) {
-      console.log('[EmployeeService] Filtering by branch:', filters.branch);
       query.andWhere('employee.branch = :branch', { branch: filters.branch });
     }
 
     if (filters?.roleName) {
-      console.log('[EmployeeService] Filtering by roleName (Case-Insensitive):', filters.roleName);
       query.andWhere('UPPER(roles.name) = :roleName', { roleName: filters.roleName.toUpperCase() });
     }
 
     if (filters?.search) {
-      console.log('[EmployeeService] Filtering by search:', filters.search);
       query.andWhere(
         '(user.firstName LIKE :search OR user.lastName LIKE :search OR user.email LIKE :search OR employee.role LIKE :search)',
         { search: `%${filters.search}%` },
       );
     }
 
-    const sql = query.getSql();
-    const parameters = query.getParameters();
-    console.log('[EmployeeService] DIAGNOSTIC - SQL:', sql);
-    console.log('[EmployeeService] DIAGNOSTIC - Params:', JSON.stringify(parameters));
 
     let results = await query.getMany();
 
@@ -330,25 +413,9 @@ export class EmployeeService {
       filters?.includeAdmins === 'true' ||
       !!filters?.userId;
     if (!includeAdmins) {
-      const before = results.length;
       results = results.filter((employee) => !this.isAdminOrAdministration(employee));
-      console.log(
-        `[EmployeeService] Excluded ${before - results.length} admin/administration from employee list`,
-      );
     }
 
-    console.log(
-      '[EmployeeService] DIAGNOSTIC - Query returned',
-      results.length,
-      'employees',
-    );
-
-    if (results.length === 0 && filters?.userId) {
-      console.log(`[EmployeeService] DIAGNOSTIC - ALERT: No employee found for userId: ${filters.userId}`);
-      // Check if record exists regardless of filters
-      const rawCheck = await this.employeeRepository.findOne({ where: { userId: filters.userId } });
-      console.log('[EmployeeService] DIAGNOSTIC - Raw record check (ignoring filters):', rawCheck ? 'FOUND' : 'NOT FOUND');
-    }
 
     return results;
   }
@@ -383,11 +450,18 @@ export class EmployeeService {
     const newOnes = (ids: string[] | undefined, have: { id: string }[] | undefined) =>
       (ids || []).filter((id) => !(have || []).some((h) => h.id === id));
 
-    const addedRoles = await this.userService.findRolesByIds(newOnes(dto.roleIds, targetUser?.roles));
-    if (addedRoles.some((r) => r.name.trim().toLowerCase() === 'admin')) {
-      throw new ForbiddenException('Only an admin can give someone the Admin role.');
+    const addedRoleIds = newOnes(dto.roleIds, targetUser?.roles);
+    const addedPermIds = newOnes(dto.permissionIds, targetUser?.permissions);
+    // Nobody but an admin changes their own access.
+    if (targetUser && targetUser.id === actor?.id && (addedRoleIds.length || addedPermIds.length)) {
+      throw new ForbiddenException('You cannot give yourself roles or permissions. Ask an admin.');
     }
-    if (newOnes(dto.permissionIds, targetUser?.permissions).length) {
+    const addedRoles = await this.userService.findRolesByIds(addedRoleIds);
+    const blocked = addedRoles.find((r) => isAdminOnlyRole(r));
+    if (blocked) {
+      throw new ForbiddenException(`Only an admin can give someone the ${blocked.name} role.`);
+    }
+    if (addedPermIds.length) {
       throw new ForbiddenException('Only an admin can give extra permissions.');
     }
 
@@ -395,9 +469,41 @@ export class EmployeeService {
     const emailChanged = dto.email && dto.email.trim().toLowerCase() !== targetUser.email.toLowerCase();
     const adminRemoved =
       dto.roleIds &&
-      targetUser.roles.some((r) => r.name.trim().toLowerCase() === 'admin' && !dto.roleIds!.includes(r.id));
+      targetUser.roles.some((r) => isAdminRole(r, target?.companyId) && !dto.roleIds!.includes(r.id));
     if (dto.password || emailChanged || adminRemoved) {
       throw new ForbiddenException("Only an admin can change another admin's login or role.");
+    }
+  }
+
+  /**
+   * With "CEO/Founder must approve promotions" on (the default), a salary or
+   * designation change goes through POST /hr/promotions, not a direct edit.
+   * CEO/Founder (the approvers) may still change it directly, and so may a
+   * company admin while "admin bypasses promotion approval" is on.
+   */
+  async assertPayChangeAllowed(
+    actor: any,
+    target: Employee,
+    dto: { salary?: any; designationId?: any },
+  ): Promise<void> {
+    const salaryChanged =
+      dto.salary !== undefined && String(dto.salary ?? '') !== String(target.salary ?? '');
+    const designationChanged =
+      dto.designationId !== undefined && (dto.designationId || null) !== (target.designationId || null);
+    if (!salaryChanged && !designationChanged) return;
+    if (isCeoOrFounder(actor)) return;
+    const companyId = target.companyId || companyIdOf(actor);
+    const row = companyId ? await this.hrSettingsRepository.findOne({ where: { companyId } }) : null;
+    // Same default as DEFAULT_HR_SETTINGS.promotionRequiresApproval in hr.common.
+    const needsApproval = row?.settings?.promotionRequiresApproval ?? true;
+    // A company admin may change it directly too, unless the company turned that off
+    // (DEFAULT_HR_SETTINGS.adminBypassesPromotionApproval, default on).
+    const adminBypass = row?.settings?.adminBypassesPromotionApproval ?? true;
+    if (needsApproval && adminBypass && isCompanyAdmin(actor)) return;
+    if (needsApproval) {
+      throw new ForbiddenException(
+        'Salary and designation changes need CEO / Founder approval. Send a promotion request instead.',
+      );
     }
   }
 
@@ -415,22 +521,29 @@ export class EmployeeService {
       permissionIds?: string[];
       email?: string;
       phone?: string;
-      password?: string;
     },
+    actor?: any,
   ): Promise<Employee | null> {
-    console.log('[EmployeeService] Updating employee:', id);
     try {
       const employee = await this.findOne(id);
       if (!employee) {
-        console.log('[EmployeeService] Employee not found:', id);
         return null;
       }
+      if (updateEmployeeDto.status !== undefined) {
+        updateEmployeeDto.status = this.checkedStatus(updateEmployeeDto.status);
+      }
+      const nextDept = updateEmployeeDto.departmentId !== undefined ? updateEmployeeDto.departmentId || null : null;
+      const nextDesig = updateEmployeeDto.designationId !== undefined ? updateEmployeeDto.designationId || null : null;
+      await this.assertOwnTeamAndTitle(
+        employee.companyId,
+        nextDept !== employee.departmentId ? nextDept : null,
+        nextDesig !== employee.designationId ? nextDesig : null,
+      );
 
       const firstName = updateEmployeeDto.firstName;
       const lastName = updateEmployeeDto.lastName;
-      const email = updateEmployeeDto.email;
+      const email = updateEmployeeDto.email?.trim().toLowerCase();
       const phone = updateEmployeeDto.phone;
-      const password = updateEmployeeDto.password;
       const roleIds = updateEmployeeDto.roleIds;
       const permissionIds = updateEmployeeDto.permissionIds;
 
@@ -472,12 +585,37 @@ export class EmployeeService {
         }
       });
 
+      // Made active again: the package must have room.
+      if (
+        employeeUpdate.status !== undefined &&
+        statusKey(employeeUpdate.status) === 'active' &&
+        statusKey(employee.status) !== 'active'
+      ) {
+        await this.assertSeatFree(employeeUpdate.companyId || employee.companyId);
+      }
+
+      // A new login email: free, and not a login this person also uses at another company.
+      if (email && employee.userId && email !== String(employee.user?.email || '').toLowerCase()) {
+        const taken = await this.userService.findByEmail(email);
+        if (taken && taken.id !== employee.userId) {
+          throw new ConflictException(`The email "${email}" is already used by another account.`);
+        }
+        const elsewhere = await this.employeeRepository
+          .createQueryBuilder('e')
+          .where('e.userId = :uid', { uid: employee.userId })
+          .andWhere('e.companyId != :cid', { cid: employee.companyId })
+          .andWhere('e.isDeleted = false')
+          .getCount();
+        if (elsewhere) {
+          throw new ForbiddenException('This login is also used at another company. The person must change their email themselves.');
+        }
+      }
+
       if (
         firstName ||
         lastName ||
         email ||
         phone ||
-        password ||
         updateEmployeeDto.avatar ||
         roleIds !== undefined ||
         permissionIds !== undefined
@@ -488,7 +626,6 @@ export class EmployeeService {
           if (lastName) userUpdate.lastName = lastName;
           if (email) userUpdate.email = email;
           if (phone) userUpdate.phone = phone;
-          if (password) userUpdate.password = password;
           if (updateEmployeeDto.avatar) {
             userUpdate.avatar = updateEmployeeDto.avatar;
           }
@@ -512,7 +649,14 @@ export class EmployeeService {
               !finalRoleIds.every(id => oldRoleIds.includes(id)) ||
               !oldRoleIds.every(id => finalRoleIds.includes(id));
 
-            user.roles = await this.userService.findRolesByIds(finalRoleIds, employee.companyId || null);
+            // The same login can work for other companies: keep the roles it
+            // holds there. Only this company's roles are replaced here.
+            const held = (user.roles?.length ? user.roles : employee.user?.roles) || [];
+            const otherCompanies = held.filter(
+              (r: any) => r?.companyId && employee.companyId && r.companyId !== employee.companyId,
+            );
+            const chosen = await this.userService.findRolesByIds(finalRoleIds, employee.companyId || null);
+            user.roles = [...chosen, ...otherCompanies.filter((r: any) => !chosen.some((c) => c.id === r.id))];
           }
           if (permissionIds) {
             user.permissions = await this.userService.findPermissionsByIds(
@@ -553,12 +697,37 @@ export class EmployeeService {
         }
       }
 
-      console.log(
-        '[EmployeeService] Updating employee record:',
-        employeeUpdate,
-      );
-      await this.employeeRepository.update(id, employeeUpdate);
-      return this.findOne(id);
+      if (Object.keys(employeeUpdate).length) {
+        await this.employeeRepository.update(id, employeeUpdate);
+      }
+      const saved = await this.findOne(id);
+
+      // Salary or designation edited here: HR keeps the career history and the
+      // salary structure in step (PeopleService listens).
+      const before: any = {};
+      const after: any = {};
+      const money = (v: any) => Number(String(v ?? '0').replace(/[^\d.]/g, '')) || 0;
+      if (employeeUpdate.salary !== undefined && money(employeeUpdate.salary) !== money(employee.salary)) {
+        before.salary = money(employee.salary);
+        after.salary = money(employeeUpdate.salary);
+      }
+      if (employeeUpdate.designationId !== undefined && (employeeUpdate.designationId || null) !== (employee.designationId || null)) {
+        before.designation = employee.designation?.name || null;
+        after.designation = saved?.designation?.name || null;
+      }
+      if (Object.keys(after).length) {
+        this.eventEmitter.emit('employee.pay.changed', {
+          employeeId: id,
+          before,
+          after,
+          byName: actor ? [actor.firstName, actor.lastName].filter(Boolean).join(' ') || actor.email : undefined,
+          actorUserId: actor?.id,
+        });
+      }
+      if (employeeUpdate.status !== undefined && statusKey(employeeUpdate.status) !== statusKey(employee.status)) {
+        await this.afterStatusChange(employee, employeeUpdate.status, actor);
+      }
+      return saved;
     } catch (error) {
       console.error('[EmployeeService] Update failed:', error);
       throw error;
@@ -598,7 +767,7 @@ export class EmployeeService {
   // }
   // }
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor?: any): Promise<void> {
     try {
       // Employee ko fetch karo without relations (safe)
       const employee = await this.employeeRepository.findOne({
@@ -612,7 +781,13 @@ export class EmployeeService {
       // Soft delete
       await this.employeeRepository.update(id, { isDeleted: true });
       await this.endLoginIfGone(employee.userId);
-      console.log(`[EmployeeService] Employee ${id} soft-deleted`);
+      this.eventEmitter.emit('employee.removed', {
+        employeeId: id,
+        userId: employee.userId,
+        companyId: employee.companyId,
+        actorUserId: actor?.id,
+        actorName: actor ? [actor.firstName, actor.lastName].filter(Boolean).join(' ') || actor.email : undefined,
+      });
     } catch (error) {
       console.error('[EmployeeService] Failed to delete employee:', error);
       throw error; // <-- ye line add karni hai
@@ -626,9 +801,12 @@ export class EmployeeService {
    */
   private async endLoginIfGone(userId: string | null): Promise<void> {
     if (!userId) return;
-    const stillEmployed = await this.employeeRepository.count({
-      where: { userId, isDeleted: false, status: 'active' },
-    });
+    const stillEmployed = await this.employeeRepository
+      .createQueryBuilder('e')
+      .where('e.userId = :userId', { userId })
+      .andWhere('e.isDeleted = false')
+      .andWhere("LOWER(COALESCE(e.status, 'active')) NOT IN (:...gone)", { gone: ['inactive', 'terminated', 'resigned', 'left'] })
+      .getCount();
     if (stillEmployed) return;
     const user = await this.userService.findById(userId);
     if (!user || isCompanyAdmin(user)) return;
@@ -636,24 +814,64 @@ export class EmployeeService {
     await this.userService.saveUser(user);
   }
 
+  /** People on record (removed records not counted). */
   async count(companyId?: string): Promise<number> {
-    const query = this.employeeRepository.createQueryBuilder('employee');
+    const query = this.employeeRepository
+      .createQueryBuilder('employee')
+      .where('employee.isDeleted = :isDeleted', { isDeleted: false });
 
     if (companyId) {
-      query.where('employee.companyId = :companyId', { companyId });
+      query.andWhere('employee.companyId = :companyId', { companyId });
     }
 
     return query.getCount();
   }
 
   // Set employee status (active/terminated)
-  async setStatus(id: string, status: string) {
-    return this.employeeRepository.update(id, { status });
+  async setStatus(id: string, status: string, actor?: any) {
+    const value = this.checkedStatus(status);
+    const employee = await this.employeeRepository.findOne({ where: { id }, relations: ['user'] });
+    if (!employee) throw new BadRequestException('Employee not found');
+    if (statusKey(value) === 'active' && statusKey(employee.status) !== 'active') {
+      await this.assertSeatFree(employee.companyId);
+    }
+    const result = await this.employeeRepository.update(id, { status: value });
+    if (statusKey(value) !== statusKey(employee.status)) await this.afterStatusChange(employee, value, actor);
+    return result;
   }
 
-  async fixEmployeeRoles(companyId?: string) {
+  /**
+   * Leaving (inactive, terminated, resigned, left) ends the login the same way
+   * removal does; coming back to active turns it on again. Admins are told.
+   */
+  private async afterStatusChange(employee: Employee, status: string, actor?: any) {
+    const exited = EXITED_STATUSES.includes(statusKey(status));
+    if (exited) {
+      await this.endLoginIfGone(employee.userId);
+    } else if (statusKey(status) === 'active' && employee.userId) {
+      const user = await this.userService.findById(employee.userId);
+      if (user && user.isActive === false) {
+        user.isActive = true;
+        await this.userService.saveUser(user);
+      }
+    }
+    this.eventEmitter.emit('employee.status.changed', {
+      employeeId: employee.id,
+      userId: employee.userId,
+      companyId: employee.companyId,
+      from: employee.status || null,
+      to: status,
+      exited,
+      actorUserId: actor?.id,
+      actorName: actor ? [actor.firstName, actor.lastName].filter(Boolean).join(' ') || actor.email : undefined,
+    });
+  }
+
+  /** Gives every employee of ONE company that company's Employee role. */
+  async fixEmployeeRoles(companyId: string) {
+    if (!companyId) throw new BadRequestException('Choose the company to fix.');
     console.log('[EmployeeService] Fixing employee roles...');
-    const employees = await this.findAll({}); // Get all
+    const employees = await this.findAll({ companyId });
     let count = 0;
     let skipped = 0;
 
@@ -661,7 +879,7 @@ export class EmployeeService {
       if (employee.userId) {
         try {
           // EVERYONE should have the "Employee" role in a Real-World company
-          await this.userService.assignRole(employee.userId, 'Employee');
+          await this.userService.assignRole(employee.userId, 'Employee', companyId);
           count++;
         } catch (e) {
           console.error(
@@ -675,14 +893,24 @@ export class EmployeeService {
       message: `Fixed roles for ${count} employees. Skipped ${skipped} admins.`,
     };
   }
+  /** The Manager role of this company (or the shared one), never another company's. */
+  private async managerRoleFor(companyId: string | null | undefined) {
+    const role = await this.userService.findRoleByName('Manager', companyId || null);
+    if (!role || (role.companyId && role.companyId !== companyId)) return null;
+    return role;
+  }
+
   async bulkAssignManagers(employeeIds: string[]): Promise<any> {
     const results = { success: 0, failed: 0 };
-    const managerRole = await this.userService.findRoleByName('Manager');
-    if (!managerRole) throw new Error('Manager role not found in system');
 
     for (const id of employeeIds) {
       try {
         const employee = await this.findOne(id);
+        const managerRole = employee ? await this.managerRoleFor(employee.companyId) : null;
+        if (!managerRole) {
+          results.failed++;
+          continue;
+        }
         if (employee && employee.userId) {
           // 1. Assign "Manager" role (Service already handles adding "Employee" via my recent fix)
           const user = await this.userService.findById(employee.userId);
@@ -728,8 +956,8 @@ export class EmployeeService {
     const user = await this.userService.findById(employee.userId);
     if (!user) throw new Error('User not found');
 
-    const managerRole = await this.userService.findRoleByName('Manager');
-    if (!managerRole) throw new Error('Manager role not found');
+    const managerRole = await this.managerRoleFor(employee.companyId);
+    if (!managerRole) throw new BadRequestException('This company has no Manager role');
 
     // 1. Remove manager role from User entity
     user.roles = user.roles.filter(r => r.id !== managerRole.id);
@@ -767,6 +995,8 @@ export class EmployeeService {
     if (code.startsWith('ADM-')) return true;
 
     const userRoles = employee.user?.roles || [];
-    return userRoles.some((r) => ADMIN_NAMES.has((r.name || '').trim().toUpperCase()));
+    return userRoles.some(
+      (r) => ADMIN_NAMES.has((r.name || '').trim().toUpperCase()) || isAdminRole(r, employee.companyId),
+    );
   }
 }

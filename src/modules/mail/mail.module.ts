@@ -3,6 +3,7 @@ import { MailerModule } from '@nestjs-modules/mailer';
 import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.adapter';
 import { ConfigService } from '@nestjs/config';
 import { join } from 'path';
+import { existsSync } from 'fs';
 import { MailService } from './mail.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Company } from '../companies/company.entity';
@@ -14,6 +15,14 @@ handlebars.registerHelper('eq', function (v1, v2) {
   return v1 === v2;
 });
 
+// Templates sit next to this file in dist (nest-cli copies them) and under
+// src when run from source or bundled by Vercel. Use whichever exists.
+const templateDir = [
+  join(__dirname, 'templates'),
+  join(process.cwd(), 'dist', 'modules', 'mail', 'templates'),
+  join(process.cwd(), 'src', 'modules', 'mail', 'templates'),
+].find((dir) => existsSync(dir)) || join(process.cwd(), 'src', 'modules', 'mail', 'templates');
+
 @Global()
 @Module({
   imports: [
@@ -24,8 +33,10 @@ handlebars.registerHelper('eq', function (v1, v2) {
           host: config.get('MAIL_HOST') || 'smtp.gmail.com',
           port: config.get('MAIL_PORT') || 465,
           secure: true, // Switched to 465 SSL connection
+          // Certificates are checked. Only for a mail server with a
+          // self-signed certificate set MAIL_TLS_INSECURE=true.
           tls: {
-            rejectUnauthorized: false,
+            rejectUnauthorized: config.get('MAIL_TLS_INSECURE') !== 'true',
           },
           auth: {
             user: config.get('MAIL_USER'),
@@ -33,10 +44,10 @@ handlebars.registerHelper('eq', function (v1, v2) {
           },
         },
         defaults: {
-          from: '"Difmo Pvt Ltd" <info@difmo.com>',
+          from: config.get('MAIL_FROM') || '"Difmo Pvt Ltd" <info@difmo.com>',
         },
         template: {
-          dir: join(process.cwd(), 'src', 'modules', 'mail', 'templates'),
+          dir: templateDir,
           adapter: new HandlebarsAdapter(),
           options: {
             strict: true,

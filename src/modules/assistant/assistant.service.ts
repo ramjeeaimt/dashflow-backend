@@ -1,6 +1,7 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, Repository } from 'typeorm';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { AssistantReminder, AssistantUsage } from './assistant.entities';
 import { planOf } from '../../common/plans';
@@ -54,7 +55,18 @@ export class AssistantService {
     const pdfs = files.filter((f) => f.mimetype === 'application/pdf' || /\.pdf$/i.test(f.originalname));
     const promptTokens = this.tokens(message) + images.length * 800 + pdfs.length * 1200;
 
-    if (row.tokensUsed + promptTokens > plan.aiMonthlyTokens) {
+    // Reserve the prompt's tokens in one UPDATE: two chats at once can no
+    // longer both pass the check and go over the allowance.
+    const reserved = await this.usageRepo
+      .createQueryBuilder()
+      .update(AssistantUsage)
+      .set({ tokensUsed: () => `"tokensUsed" + ${Number(promptTokens)}` })
+      .where('id = :id', { id: row.id })
+      .andWhere(`"tokensUsed" + :spend <= :limit`, { spend: promptTokens, limit: plan.aiMonthlyTokens })
+      .execute();
+    if (!reserved.affected) {
+      const fresh = await this.usageRepo.findOne({ where: { id: row.id } });
+      if (fresh) row.tokensUsed = fresh.tokensUsed;
       throw new HttpException(
         {
           message: `This month's ${plan.name} allowance is used up (${plan.aiMonthlyTokens.toLocaleString()} tokens). It resets next month.`,
@@ -76,19 +88,8 @@ export class AssistantService {
           remindAt: reminder.when,
         }),
       );
-      if (company?.id) {
-        await this.notifications
-          .send({
-            title: reminder.title,
-            message: reminder.note,
-            type: 'push',
-            recipientFilter: 'employees',
-            recipientIds: [user.id],
-            companyId: company.id,
-            metadata: { type: 'assistant-reminder', reminderId: saved.id },
-          } as any)
-          .catch((e) => this.logger.warn(`Reminder push failed: ${e?.message}`));
-      }
+      // The chat bubble below is the confirmation. The push itself goes out
+      // at remindAt, from sendDueReminders() (minute cron or the tick URL).
       bubbles.push({
         id: saved.id,
         role: 'assistant',
@@ -120,11 +121,64 @@ export class AssistantService {
       text,
     });
 
-    const spent = promptTokens + this.tokens(text);
-    row.tokensUsed += spent;
-    await this.usageRepo.save(row);
+    const replyTokens = this.tokens(text);
+    const spent = promptTokens + replyTokens;
+    await this.usageRepo.increment({ id: row.id }, 'tokensUsed', replyTokens);
+    const after = await this.usageRepo.findOne({ where: { id: row.id } });
+    row.tokensUsed = after?.tokensUsed ?? row.tokensUsed + spent;
 
     return { usage: this.meter(row.tokensUsed, plan), spent, bubbles };
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE, { name: 'assistant-reminders' })
+  async runScheduled(): Promise<void> {
+    await this.sendDueReminders();
+  }
+
+  /**
+   * Sends every reminder whose time has come, once. Each row is claimed
+   * (sentAt set) before its push, so two hosts ticking at once cannot both
+   * send it. Safe to call from the scheduler and the cron URL.
+   */
+  async sendDueReminders(): Promise<{ sent: number }> {
+    let sent = 0;
+    try {
+      const due = await this.reminderRepo.find({
+        where: { sentAt: IsNull(), remindAt: LessThanOrEqual(new Date()) },
+        order: { remindAt: 'ASC' },
+        take: 100,
+      });
+      if (!due.length) return { sent };
+      const claim = await this.reminderRepo
+        .createQueryBuilder()
+        .update(AssistantReminder)
+        .set({ sentAt: new Date() })
+        .where({ id: In(due.map((r) => r.id)), sentAt: IsNull() })
+        .returning(['id'])
+        .execute();
+      const claimed = new Set<string>(
+        (Array.isArray(claim.raw) ? claim.raw : []).map((row: any) => String(row?.id)),
+      );
+      for (const reminder of due) {
+        if (!claimed.has(reminder.id) || !reminder.companyId) continue;
+        await this.notifications
+          .send({
+            title: reminder.title || 'Reminder',
+            message: reminder.note || 'Reminder',
+            type: 'push',
+            recipientFilter: 'custom',
+            recipientIds: [reminder.userId],
+            companyId: reminder.companyId,
+            metadata: { type: 'assistant-reminder', reminderId: reminder.id },
+          })
+          .then(() => sent++)
+          .catch((e) => this.logger.warn(`Reminder push failed for ${reminder.id}: ${e?.message}`));
+      }
+      if (sent) this.logger.log(`Assistant reminders sent: ${sent}.`);
+    } catch (err) {
+      this.logger.error(`Assistant reminder tick failed: ${err?.message}`);
+    }
+    return { sent };
   }
 
   private async reply(message: string, files: Express.Multer.File[], savedReminder: boolean) {
@@ -228,8 +282,17 @@ export class AssistantService {
     const period = new Date().toISOString().slice(0, 7);
     let row = await this.usageRepo.findOne({ where: { userId, period } });
     if (!row) {
-      row = this.usageRepo.create({ userId, companyId, period, tokensUsed: 0 });
-      row = await this.usageRepo.save(row);
+      // Two first chats of the month at once: the second insert is ignored
+      // (unique userId + period) instead of failing.
+      await this.usageRepo
+        .createQueryBuilder()
+        .insert()
+        .into(AssistantUsage)
+        .values({ userId, companyId, period, tokensUsed: 0 })
+        .orIgnore()
+        .execute();
+      row = await this.usageRepo.findOne({ where: { userId, period } });
+      if (!row) throw new HttpException('Could not start this month\'s allowance. Try again.', HttpStatus.SERVICE_UNAVAILABLE);
     }
     return row;
   }

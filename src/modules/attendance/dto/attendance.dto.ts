@@ -63,6 +63,7 @@ export class CreateAttendanceDto {
 
   @IsString()
   @IsOptional()
+  @IsIn(['present', 'absent', 'leave', 'half-day', 'early_departure', 'late', 'early_checkin', 'wfh'])
   status?: string;
 
   @IsNumber()

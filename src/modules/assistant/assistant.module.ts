@@ -13,5 +13,6 @@ import { NotificationsModule } from '../notifications/notifications.module';
   ],
   controllers: [AssistantController],
   providers: [AssistantService],
+  exports: [AssistantService],
 })
 export class AssistantModule {}

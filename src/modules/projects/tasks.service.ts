@@ -8,7 +8,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { INACTIVE_PROJECT_STATUSES, isActiveProject } from './projects.service';
-import { companyIdOf } from '../../common/platform';
+import { companyIdOf, isAdminRole } from '../../common/platform';
 import { Task } from './entities/task.entity';
 import { TaskComment } from './entities/task-comment.entity';
 import { TaskActivity } from './entities/task-activity.entity';
@@ -122,6 +122,8 @@ export interface TaskActor {
   employeeId: string | null;
   privileged: boolean;
   canCreate: boolean;
+  /** Request-scoped cache of the projects this person is on. */
+  projectIds?: Promise<string[]>;
 }
 
 @Injectable()
@@ -180,7 +182,11 @@ export class TasksService implements OnModuleInit {
     } catch {
       /* fall back to role names */
     }
-    const privileged = roleNames.some((r) => PRIVILEGED_ROLES.has(r)) || canUpdateAny;
+    const privileged =
+      roleNames.some((r) => PRIVILEGED_ROLES.has(r)) ||
+      // A role with the "Admin role" tick in the active company.
+      (user?.roles || []).some((r: any) => typeof r === 'object' && isAdminRole(r, companyIdOf(user))) ||
+      canUpdateAny;
 
     let employeeId: string | null = null;
     const companyId = companyIdOf(user);
@@ -209,7 +215,7 @@ export class TasksService implements OnModuleInit {
   async boardOptions(actor: TaskActor, includeInactive: boolean) {
     const companyId = actor.companyId;
     if (!companyId) return { projects: [], employees: [] };
-    const ids = actor.privileged ? null : await this.projectIdsForEmployee(actor.employeeId, companyId);
+    const ids = actor.privileged ? null : await this.actorProjectIds(actor);
     const projects = await this.projectRepository.find({
       where: ids ? { companyId, id: In(ids) } : { companyId },
       select: ['id', 'projectName', 'status', 'phase'],
@@ -328,7 +334,7 @@ export class TasksService implements OnModuleInit {
     // Non-privileged users only see tasks they own, are assigned, or that sit in
     // a project they're a member of.
     if (!actor.privileged) {
-      const projectIds = await this.projectIdsForEmployee(actor.employeeId, actor.companyId);
+      const projectIds = await this.actorProjectIds(actor);
       query.andWhere(
         '(task.assigneeId = :empId OR task.assigneeIds LIKE :empLike OR task.createdById = :userId' +
           (projectIds.length ? ' OR task.projectId IN (:...projectIds)' : '') +
@@ -363,7 +369,7 @@ export class TasksService implements OnModuleInit {
           seenAt: new Date().toISOString(),
         };
         task.assigneeStatuses = statuses;
-        await this.taskRepository.update(task.id, { assigneeStatuses: statuses });
+        await this.setAssigneeStatus(task.id, actor.employeeId, statuses[actor.employeeId], true);
       }
     }
 
@@ -387,23 +393,7 @@ export class TasksService implements OnModuleInit {
         : Promise.resolve(null),
     ]);
 
-    const logs = [
-      ...timeLogs.map((t) => ({ ...t, hours: Number(t.hours), source: 'manual' })),
-      ...timerEntries
-        .filter((e) => e.durationMinutes != null && e.durationMinutes > 0)
-        .map((e) => ({
-          id: `timer-${e.id}`,
-          taskId: id,
-          userName: e.employee?.user
-            ? `${e.employee.user.firstName || ''} ${e.employee.user.lastName || ''}`.trim()
-            : 'Timer',
-          hours: Math.round((e.durationMinutes / 60) * 100) / 100,
-          note: e.description && e.description !== task.title ? e.description : 'Timer',
-          workDate: e.startTime ? new Date(e.startTime).toLocaleDateString('en-CA') : null,
-          createdAt: e.startTime,
-          source: 'timer',
-        })),
-    ].sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const logs = this.mergeTimeLogs(task, timeLogs, timerEntries);
 
     let parentTitle = parent?.title || null;
     if (parent && !actor.privileged) {
@@ -442,7 +432,37 @@ export class TasksService implements OnModuleInit {
   }
 
   async getTimeLogs(id: string, actor: TaskActor): Promise<any[]> {
-    return (await this.getTaskDetail(id, actor)).timeLogs;
+    const task = await this.loadVisible(id, actor);
+    const [timeLogs, timerEntries] = await Promise.all([
+      this.timeLogRepository.find({ where: { taskId: id }, order: { createdAt: 'DESC' } }),
+      this.timeEntryRepository.find({
+        where: { taskId: id },
+        relations: ['employee', 'employee.user'],
+        order: { startTime: 'DESC' },
+      }),
+    ]);
+    return this.mergeTimeLogs(task, timeLogs, timerEntries);
+  }
+
+  /** Manual time logs plus finished timer entries, newest first. */
+  private mergeTimeLogs(task: Task, timeLogs: TaskTimeLog[], timerEntries: TimeEntry[]): any[] {
+    return [
+      ...timeLogs.map((t) => ({ ...t, hours: Number(t.hours), source: 'manual' })),
+      ...timerEntries
+        .filter((e) => e.durationMinutes != null && e.durationMinutes > 0)
+        .map((e) => ({
+          id: `timer-${e.id}`,
+          taskId: task.id,
+          userName: e.employee?.user
+            ? `${e.employee.user.firstName || ''} ${e.employee.user.lastName || ''}`.trim()
+            : 'Timer',
+          hours: Math.round((e.durationMinutes / 60) * 100) / 100,
+          note: e.description && e.description !== task.title ? e.description : 'Timer',
+          workDate: e.startTime ? new Date(e.startTime).toLocaleDateString('en-CA') : null,
+          createdAt: e.startTime,
+          source: 'timer',
+        })),
+    ].sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
   // ---- writes -------------------------------------------------------------
@@ -510,10 +530,11 @@ export class TasksService implements OnModuleInit {
       await this.log(saved.parentTaskId, 'subtask_added', actor, `added subtask "${saved.title}"`);
     }
     if (assigneeIds.length) {
-      const names = await Promise.all(assigneeIds.map((id) => this.employeeName(id)));
+      const names = await this.employeeNames(assigneeIds);
       await this.log(saved.id, 'assigned', actor, `assigned to ${names.join(', ')}`);
       this.notifyAssignees(saved, assigneeIds, actor).catch(() => undefined);
     }
+    this.noticeAdmins(saved, actor, 'created task', 'created');
     await this.syncAlarmFor(assigneeIds);
 
     return this.getTaskDetail(saved.id, actor);
@@ -618,12 +639,8 @@ export class TasksService implements OnModuleInit {
       } else if (change.field === 'assigneeIds') {
         const toIds: string[] = Array.isArray(change.to) ? change.to : [];
         const fromIds: string[] = Array.isArray(change.from) ? change.from : [];
-        const toName = toIds.length
-          ? (await Promise.all(toIds.map((eid) => this.employeeName(eid)))).join(', ')
-          : 'unassigned';
-        const fromName = fromIds.length
-          ? (await Promise.all(fromIds.map((eid) => this.employeeName(eid)))).join(', ')
-          : 'unassigned';
+        const toName = toIds.length ? (await this.employeeNames(toIds)).join(', ') : 'unassigned';
+        const fromName = fromIds.length ? (await this.employeeNames(fromIds)).join(', ') : 'unassigned';
         await this.log(id, 'assigned', actor, `updated assignees from ${fromName} to ${toName}`, {
           field: 'assignee',
           fromValue: fromName,
@@ -655,6 +672,22 @@ export class TasksService implements OnModuleInit {
       }
     }
 
+    if (changes.length) {
+      const fields = [
+        ...new Set(
+          changes.map((c) =>
+            c.field === 'assigneeId' || c.field === 'assigneeIds' ? 'assignees' : TRACKED_FIELDS[c.field] || c.field,
+          ),
+        ),
+      ];
+      const status = changes.find((c) => c.field === 'status');
+      const what =
+        status && changes.length === 1
+          ? `moved to ${this.label('status', status.to)}:`
+          : `updated ${fields.join(', ')} on`;
+      this.noticeAdmins(saved, actor, what, status ? 'status_changed' : 'updated');
+    }
+
     const deadlineChanged =
       previousDeadline !== (saved.deadline ? new Date(saved.deadline).getTime() : null);
     const savedAssigneeIds = this.taskAssigneeIds(saved);
@@ -670,9 +703,37 @@ export class TasksService implements OnModuleInit {
     return this.getTaskDetail(id, actor);
   }
 
-  /** Lightweight reorder/move used by kanban drag — one status/order write, one log line. */
-  async moveTask(id: string, status: string, order: number, actor: TaskActor): Promise<any> {
-    return this.updateTask(id, { status, order }, actor);
+  /**
+   * Kanban drag. The server picks the position: the card goes just above
+   * `beforeId` (a card in the same column), or to the top of the column.
+   * The whole column is renumbered in one locked transaction, so hidden cards
+   * and two people dropping at once can't leave clashing or wrong positions.
+   * `order` from older clients is ignored (they always meant "top").
+   */
+  async moveTask(id: string, status: string, _order: number, actor: TaskActor, beforeId?: string | null): Promise<any> {
+    const task = await this.loadVisible(id, actor);
+    const target = normalizeTaskStatus(status) || normalizeTaskStatus(task.status) || 'todo';
+    if (target !== (normalizeTaskStatus(task.status) || 'todo')) {
+      await this.updateTask(id, { status: target }, actor);
+    }
+    await this.taskRepository.manager.transaction(async (em) => {
+      await em.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`task-order:${actor.companyId}:${target}`]);
+      const rows: { id: string }[] = await em.query(
+        `SELECT "id" FROM "task" WHERE "companyId" = $1 AND LOWER("status") = $2 AND "id" <> $3
+         ORDER BY "order" ASC, "createdAt" DESC`,
+        [actor.companyId, target, id],
+      );
+      const ids = rows.map((r) => r.id);
+      const at = beforeId && isUuid(beforeId) ? ids.indexOf(beforeId) : -1;
+      ids.splice(at >= 0 ? at : 0, 0, id);
+      await em.query(
+        `UPDATE "task" t SET "order" = v.ord - 1
+           FROM unnest($1::uuid[]) WITH ORDINALITY AS v(id, ord)
+          WHERE t."id" = v.id AND t."order" IS DISTINCT FROM (v.ord - 1)::int`,
+        [ids],
+      );
+    });
+    return this.getTaskDetail(id, actor);
   }
 
   /** Record whether an assignee accepted or declined a task (starts as 'pending'). */
@@ -699,7 +760,7 @@ export class TasksService implements OnModuleInit {
       acceptance: acceptance as 'pending' | 'accepted' | 'declined',
       respondedAt: acceptance === 'pending' ? null : now,
     };
-    await this.taskRepository.update(task.id, { assigneeStatuses: statuses });
+    await this.setAssigneeStatus(task.id, empId, statuses[empId]);
 
     await this.log(
       id,
@@ -709,6 +770,7 @@ export class TasksService implements OnModuleInit {
       { field: 'acceptance', fromValue: prev.acceptance, toValue: acceptance },
     );
     if (acceptance !== 'pending') {
+      this.noticeAdmins(task, actor, acceptance, 'updated');
       this.notifyUsers(
         task,
         [task.createdById],
@@ -756,6 +818,7 @@ export class TasksService implements OnModuleInit {
     if (task.parentTaskId) {
       await this.log(task.parentTaskId, 'updated', actor, `removed subtask "${task.title}"`);
     }
+    this.noticeAdmins(task, actor, 'deleted task', 'deleted');
     await this.syncAlarmFor(doomed.flatMap((row) => this.taskAssigneeIds(row)));
 
     return { success: true };
@@ -776,6 +839,7 @@ export class TasksService implements OnModuleInit {
     );
 
     await this.log(id, 'commented', actor, `commented: "${this.truncate(content, 80)}"`);
+    this.noticeAdmins(task, actor, 'commented on', 'commented');
 
     // Ping all assignees when someone else comments on their task.
     const commentAssignees = this.taskAssigneeIds(task);
@@ -804,7 +868,7 @@ export class TasksService implements OnModuleInit {
   }
 
   async logTime(id: string, data: any, actor: TaskActor): Promise<any> {
-    await this.loadVisible(id, actor);
+    const task = await this.loadVisible(id, actor);
 
     const hours = Number(data?.hours);
     if (!Number.isFinite(hours) || hours <= 0 || hours > 24) {
@@ -825,8 +889,22 @@ export class TasksService implements OnModuleInit {
     );
 
     await this.log(id, 'time_logged', actor, `logged ${hours}h${data.note ? ` — ${this.truncate(data.note, 60)}` : ''}`);
+    this.noticeAdmins(task, actor, `logged ${hours}h on`, 'time_logged');
 
     return { ...log, hours: Number(log.hours) };
+  }
+
+  /**
+   * Writes one assignee's entry inside `assigneeStatuses` only, so a "seen"
+   * write and another person's accept/decline can't overwrite each other.
+   * `onlyIfMissing` (the "seen" write) skips it once a seen time is stored.
+   */
+  private async setAssigneeStatus(taskId: string, employeeId: string, value: any, onlyIfMissing = false): Promise<void> {
+    await this.taskRepository.query(
+      `UPDATE "task" SET "assigneeStatuses" = jsonb_set(COALESCE("assigneeStatuses", '{}'::jsonb), ARRAY[$2::text], $3::jsonb, true)
+        WHERE "id" = $1` + (onlyIfMissing ? ` AND COALESCE("assigneeStatuses" -> $2::text ->> 'seenAt', '') = ''` : ''),
+      [taskId, employeeId, JSON.stringify(value)],
+    );
   }
 
   // ---- visibility helpers -------------------------------------------------
@@ -840,19 +918,27 @@ export class TasksService implements OnModuleInit {
     return (await this.directProjects(employeeId, companyId)).map(p => p.id);
   }
 
+  /** Same as projectIdsForEmployee, looked up once per request (cached on the actor). */
+  private actorProjectIds(actor: TaskActor): Promise<string[]> {
+    if (!actor.projectIds) {
+      actor.projectIds = this.projectIdsForEmployee(actor.employeeId, actor.companyId);
+      actor.projectIds.catch(() => { actor.projectIds = undefined; });
+    }
+    return actor.projectIds;
+  }
+
+  /** Projects whose team list holds this employee, matched in SQL (not by loading every project). */
   private async directProjects(employeeId: string | null, companyId: string): Promise<Project[]> {
-    if (!employeeId || !companyId) return [];
-    const projects = await this.projectRepository.find({
-      where: { companyId }, select: ['id', 'assignedPeople', 'projectName', 'phase', 'status'],
-    });
-    return projects.filter(p => {
-      const people = Array.isArray(p.assignedPeople)
-        ? p.assignedPeople
-        : String(p.assignedPeople || '')
-            .replace(/[{}"]/g, '')
-            .split(',');
-      return people.some(value => String(value).trim() === employeeId);
-    });
+    if (!employeeId || !companyId || !isUuid(employeeId)) return [];
+    return this.projectRepository
+      .createQueryBuilder('p')
+      .select(['p.id', 'p.assignedPeople', 'p.projectName', 'p.phase', 'p.status'])
+      .where('p.companyId = :companyId', { companyId })
+      .andWhere(
+        `(',' || LOWER(REGEXP_REPLACE(COALESCE("p"."assignedPeople", ''), '[{}" ]', '', 'g')) || ',') LIKE :member`,
+        { member: `%,${employeeId.toLowerCase()},%` },
+      )
+      .getMany();
   }
 
   async myProjects(actor: TaskActor) {
@@ -895,7 +981,7 @@ export class TasksService implements OnModuleInit {
         ? await this.projectRepository.findOne({ where: { id: refs.projectId } })
         : null;
       if (!project || project.companyId !== actor.companyId || !isActiveProject(project) ||
-          (!actor.privileged && !(await this.projectIdsForEmployee(actor.employeeId, actor.companyId)).includes(project.id))) {
+          (!actor.privileged && !(await this.actorProjectIds(actor)).includes(project.id))) {
         throw new BadRequestException('That project was not found.');
       }
     }
@@ -903,14 +989,18 @@ export class TasksService implements OnModuleInit {
       ...(refs.assigneeId ? [refs.assigneeId] : []),
       ...(refs.assigneeIds || []),
     ];
-    for (const aid of [...new Set(idsToCheck)]) {
-      const emp = isUuid(aid)
-        ? await this.employeeRepository.findOne({ where: { id: aid }, relations: ['user'] })
-        : null;
-      if (!emp || emp.companyId !== actor.companyId) {
-        throw new BadRequestException('That assignee was not found.');
+    const uniqueIds = [...new Set(idsToCheck)];
+    if (uniqueIds.length) {
+      if (!uniqueIds.every(isUuid)) throw new BadRequestException('That assignee was not found.');
+      const found = await this.employeeRepository.find({ where: { id: In(uniqueIds) }, relations: ['user'] });
+      const byId = new Map(found.map((e) => [e.id, e]));
+      for (const aid of uniqueIds) {
+        const emp = byId.get(aid);
+        if (!emp || emp.companyId !== actor.companyId) {
+          throw new BadRequestException('That assignee was not found.');
+        }
+        if (hasLeft(emp) || emp.user?.isActive === false) throw new BadRequestException('That person no longer works here. Pick someone else.');
       }
-      if (hasLeft(emp) || emp.user?.isActive === false) throw new BadRequestException('That person no longer works here. Pick someone else.');
     }
     let parent: Task | null = null;
     if (refs.parentTaskId) {
@@ -926,7 +1016,7 @@ export class TasksService implements OnModuleInit {
 
   private async assertCanView(task: Task, actor: TaskActor): Promise<void> {
     if (actor.privileged) return;
-    const projectIds = await this.projectIdsForEmployee(actor.employeeId, actor.companyId);
+    const projectIds = await this.actorProjectIds(actor);
     // A task's subtasks are listed on it, so whoever can open the task can open
     // them too. The limit only guards against a loop in old data.
     let current: Task | null = task;
@@ -1017,6 +1107,11 @@ export class TasksService implements OnModuleInit {
       project: this.publicProject(project),
       status,
       isMine: !!actor?.employeeId && assigneeIds.includes(actor.employeeId),
+      // The signed-in assignee's own answer, so phone and website can offer accept/decline.
+      myAcceptance:
+        actor?.employeeId && assigneeIds.includes(actor.employeeId)
+          ? statuses[actor.employeeId]?.acceptance || 'pending'
+          : null,
       canEdit: editable,
       canDelete: editable,
       estimatedHours: task.estimatedHours != null ? Number(task.estimatedHours) : null,
@@ -1087,22 +1182,36 @@ export class TasksService implements OnModuleInit {
           toValue: extra.toValue ?? null,
         }),
       );
-      if (actor.companyId) {
-        this.notificationsService
-          .send({
-            title: 'Task Activity',
-            message: `${actor.name} ${message}`,
-            type: 'push',
-            recipientFilter: 'admin',
-            companyId: actor.companyId,
-            metadata: { type: 'TASK_ACTIVITY', activityType: type, taskId },
-          })
-          .catch(() => undefined);
-      }
     } catch (err) {
       // Logging must never break the operation it records.
       console.error('[TasksService] Failed to write activity:', err?.message);
     }
+  }
+
+  /**
+   * Admins still hear about task activity (team choice, bd57d9f0), but only
+   * one notice per action, never for their own action, and with no comment
+   * text in the push. Activity rows are still written one per change by log().
+   */
+  private noticeAdmins(
+    task: { id: string; title?: string | null },
+    actor: TaskActor,
+    what: string,
+    activityType: string,
+  ): void {
+    if (!actor.companyId) return;
+    const name = task.title ? ` "${this.truncate(task.title, 60)}"` : '';
+    this.notificationsService
+      .send({
+        title: 'Task Activity',
+        message: `${actor.name} ${what}${name}`,
+        type: 'push',
+        recipientFilter: 'admin',
+        companyId: actor.companyId,
+        excludeUserIds: [actor.userId],
+        metadata: { type: 'TASK_ACTIVITY', activityType, taskId: task.id, actorUserId: actor.userId },
+      })
+      .catch(() => undefined);
   }
 
   private diff(
@@ -1122,6 +1231,19 @@ export class TasksService implements OnModuleInit {
   }
 
   // ---- small utilities ----------------------------------------------------
+
+  /** Names for several employees in one query, in the same order as `ids`. */
+  private async employeeNames(ids: string[]): Promise<string[]> {
+    const valid = [...new Set(ids.filter(isUuid))];
+    const rows = valid.length
+      ? await this.employeeRepository.find({ where: { id: In(valid) }, relations: ['user'] })
+      : [];
+    const byId = new Map(rows.map((e) => [e.id, e]));
+    return ids.map((id) => {
+      const emp = byId.get(id);
+      return emp?.user ? `${emp.user.firstName || ''} ${emp.user.lastName || ''}`.trim() : 'someone';
+    });
+  }
 
   private async employeeName(employeeId: string): Promise<string> {
     const emp = await this.employeeRepository.findOne({

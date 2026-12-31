@@ -46,6 +46,15 @@ export class ProjectsController {
     return this.projectsService.findAllClients(finalCompanyId);
   }
 
+  /** One client of the caller's company with its invoices (project details modal). */
+  @Get('clients/:id')
+  @CheckAbilities({ action: Action.Read, subject: 'client' })
+  findOneClient(@Param('id') id: string, @Request() req: any) {
+    const companyId = companyIdOf(req.user);
+    if (!companyId) throw new NotFoundException('Client not found');
+    return this.projectsService.findClientWithInvoices(id, companyId);
+  }
+
   // Projects
   @Post()
   @CheckAbilities({ action: Action.Create, subject: 'project' })

@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { Employee } from '../employees/employee.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Designation } from './designation.entity';
@@ -16,6 +17,7 @@ export class DesignationService {
   }
 
   async findAll(companyId: string): Promise<Designation[]> {
+    if (!companyId) throw new BadRequestException('Choose a company.');
     return this.designationRepository.find({ where: { companyId } });
   }
 
@@ -32,6 +34,11 @@ export class DesignationService {
   }
 
   async remove(id: string): Promise<void> {
+    const inUse = await this.designationRepository.manager.count(Employee, { where: { designationId: id, isDeleted: false } });
+    if (inUse) {
+      throw new BadRequestException(`${inUse} employee(s) have this designation. Change theirs first.`);
+    }
+    await this.designationRepository.manager.update(Employee, { designationId: id }, { designationId: null } as any);
     await this.designationRepository.delete(id);
   }
 

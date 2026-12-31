@@ -76,6 +76,26 @@ export class ProjectsService {
     return this.clientRepository.find({ where: { companyId } });
   }
 
+  /** One client of this company with its invoices (project details modal). */
+  async findClientWithInvoices(id: string, companyId: string): Promise<Client> {
+    const client = UUID_PATTERN.test(String(id || '')) && companyId
+      ? await this.clientRepository.findOne({ where: { id, companyId }, relations: ['invoices'] })
+      : null;
+    if (!client) throw new NotFoundException('Client not found');
+    return client;
+  }
+
+  /** Keeps only ids of current employees of this company (drops junk and other companies' ids). */
+  private async ownEmployeeIds(ids: any, companyId?: string | null): Promise<string[]> {
+    const wanted = [...new Set(this.normalizeAssigned(ids).filter((id) => UUID_PATTERN.test(id)))];
+    if (!wanted.length || !companyId) return [];
+    const rows = await this.employeeRepository.find({
+      where: { id: In(wanted), companyId, isDeleted: false }, select: ['id'],
+    });
+    const found = new Set(rows.map((r) => r.id));
+    return wanted.filter((id) => found.has(id));
+  }
+
   private async checkClient(clientId?: string, companyId?: string) {
     if (!clientId) return;
     if (!companyId || !(await this.clientRepository.findOne({
@@ -97,16 +117,16 @@ export class ProjectsService {
       data.assignedPeople = (data as any)['assignedEmployeeIds'];
     }
 
-    if (Array.isArray(data.assignedPeople)) {
-      data.assignedPeople = (data.assignedPeople as string[]).join(',') as any;
+    if (data.assignedPeople !== undefined && data.assignedPeople !== null) {
+      data.assignedPeople = (await this.ownEmployeeIds(data.assignedPeople, data.companyId)).join(',') as any;
     }
 
     const project = await this.projectRepository.save(this.projectRepository.create(data));
 
     // Notify Admins about the project creation (run in background)
-    this.resolveEmployeeNames(project.assignedPeople).then(assignedNames => {
+    this.resolveEmployeeNames(project.assignedPeople, project.companyId).then(assignedNames => {
       this.notificationsService.send({
-        title: 'Difmo Pvt Ltd: New Project Created',
+        title: 'New Project Created',
         message: `A new project has been created: ${project.projectName}.`,
         type: 'both',
         recipientFilter: 'admin',
@@ -138,7 +158,7 @@ export class ProjectsService {
 
         if (recipientIds.length > 0) {
           await this.notificationsService.send({
-            title: 'Difmo Pvt Ltd: New Project Assignment',
+            title: 'New Project Assignment',
             message: `You have been assigned to a new project: ${project.projectName}.`,
             type: 'both',
             recipientFilter: 'custom',
@@ -377,6 +397,9 @@ export class ProjectsService {
 
       // Fetch old project to compare changes
       const oldProject = await this.findOneProject(id);
+      if (updateData.assignedPeople !== undefined && updateData.assignedPeople !== null) {
+        updateData.assignedPeople = await this.ownEmployeeIds(updateData.assignedPeople, oldProject?.companyId);
+      }
       await this.checkClient(updateData.clientId, oldProject?.companyId);
       const updatedFields: { field: string; oldValue: any; newValue: any }[] = [];
 
@@ -437,7 +460,7 @@ export class ProjectsService {
               const recipientEmails = recipients.map((emp) => emp.user?.email).filter(Boolean);
               if (recipientIds.length > 0) {
                 return this.notificationsService.send({
-                  title: 'Difmo Pvt Ltd: New Project Assignment',
+                  title: 'New Project Assignment',
                   message: `You have been assigned to project: ${updatedProject.projectName}.`,
                   type: 'both',
                   recipientFilter: 'custom',
@@ -460,8 +483,8 @@ export class ProjectsService {
 
         // 1. Notify Admins about the project update with changed fields (run in background)
         Promise.all([
-          this.resolveEmployeeNames(oldProject?.assignedPeople),
-          this.resolveEmployeeNames(updatedProject.assignedPeople)
+          this.resolveEmployeeNames(oldProject?.assignedPeople, updatedProject.companyId),
+          this.resolveEmployeeNames(updatedProject.assignedPeople, updatedProject.companyId)
         ]).then(([oldAssignedNames, newAssignedNames]) => {
 
           const assignedField = updatedFields.find(f => f.field === 'assignedPeople');
@@ -471,7 +494,7 @@ export class ProjectsService {
           }
 
           this.notificationsService.send({
-            title: 'Difmo Pvt Ltd: Project Updated',
+            title: 'Project Updated',
             message: `The project "${updatedProject.projectName}" has been updated.`,
             type: 'both',
             recipientFilter: 'admin',
@@ -497,30 +520,29 @@ export class ProjectsService {
   }
 
   async deleteProject(id: string): Promise<void> {
-    const manager = this.projectRepository.manager;
-    // 1. Get task IDs associated with this project
-    const tasks = await this.taskRepository.find({
-      where: { projectId: id },
-      select: ['id'],
+    // All or nothing: a failure halfway leaves the project and its tasks as they were.
+    await this.projectRepository.manager.transaction(async (manager) => {
+      const tasks = await manager.find(Task, { where: { projectId: id }, select: ['id'] });
+
+      if (tasks.length > 0) {
+        const taskIds = tasks.map(t => t.id);
+
+        // Nullify taskId in time_entry to prevent constraint violations
+        await manager.query(`UPDATE "time_entry" SET "taskId" = NULL WHERE "taskId" = ANY($1)`, [taskIds]);
+
+        // Delete sidecar data for these tasks
+        await manager.query(`DELETE FROM "task_comments" WHERE "taskId" = ANY($1)`, [taskIds]);
+        await manager.query(`DELETE FROM "task_activities" WHERE "taskId" = ANY($1)`, [taskIds]);
+        await manager.query(`DELETE FROM "task_time_logs" WHERE "taskId" = ANY($1)`, [taskIds]);
+
+        await manager.delete(Task, { id: In(taskIds) });
+      }
+
+      // The project's chat goes with it.
+      await manager.query(`DELETE FROM "project_message" WHERE "projectId" = $1`, [id]);
+
+      await manager.delete(Project, id);
     });
-
-    if (tasks.length > 0) {
-      const taskIds = tasks.map(t => t.id);
-
-      // Nullify taskId in time_entry to prevent constraint violations
-      await manager.query(`UPDATE "time_entry" SET "taskId" = NULL WHERE "taskId" = ANY($1)`, [taskIds]);
-
-      // 2. Delete sidecar data for these tasks
-      await manager.query(`DELETE FROM "task_comments" WHERE "taskId" = ANY($1)`, [taskIds]);
-      await manager.query(`DELETE FROM "task_activities" WHERE "taskId" = ANY($1)`, [taskIds]);
-      await manager.query(`DELETE FROM "task_time_logs" WHERE "taskId" = ANY($1)`, [taskIds]);
-
-      // 3. Delete tasks
-      await this.taskRepository.delete({ id: In(taskIds) });
-    }
-
-    // 4. Delete the project
-    await this.projectRepository.delete(id);
   }
 
   // Tasks
@@ -535,21 +557,15 @@ export class ProjectsService {
     });
   }
 
-  async resolveEmployeeNames(assignedPeople: any): Promise<string> {
+  async resolveEmployeeNames(assignedPeople: any, companyId?: string | null): Promise<string> {
     try {
       if (!assignedPeople) return '';
 
-      let ids: string[] = [];
-      if (Array.isArray(assignedPeople)) {
-        ids = assignedPeople;
-      } else if (typeof assignedPeople === 'string') {
-        ids = assignedPeople.split(',').map(id => id.trim()).filter(id => id);
-      }
-
-      if (ids.length === 0) return '';
+      const ids = this.normalizeAssigned(assignedPeople).filter((id) => UUID_PATTERN.test(id));
+      if (ids.length === 0 || !companyId) return '';
 
       const employees = await this.employeeRepository.find({
-        where: { id: In(ids) },
+        where: { id: In(ids), companyId },
         select: ['id', 'user'],
         relations: ['user']
       });

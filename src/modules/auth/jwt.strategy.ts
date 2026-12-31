@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { UserService } from '../users/user.service';
 import { userCache } from './auth-cache';
 import { jwtSecret, passwordStamp } from './token.util';
+import { rolesInCompany } from '../../common/platform';
 
 // Resolving the user (6-relation join) on EVERY request dominates API latency.
 // A short TTL cache bounds staleness: role/permission changes take at most
@@ -67,6 +68,15 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
     }
 
+    // Only the roles of the company being worked in count. A login can belong
+    // to several companies, and an "Admin" role from one must never make
+    // someone admin of another. Global roles and the shared Employee/Manager
+    // roles (handed out across companies) still count.
+    const activeId = user.company?.id || null;
+    if (activeId && Array.isArray(user.roles)) {
+      user.roles = rolesInCompany(user, activeId);
+    }
+
     if (this.ttlMs > 0) {
       if (this.userCache.size >= MAX_CACHE_ENTRIES) {
         this.userCache.clear(); // simple bound; rebuilt within one TTL window
@@ -77,8 +87,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     return user;
   }
 
-  /** Logins made before the current password are refused. Tokens issued before this check have no stamp. */
+  /**
+   * Logins made before the current password are refused. Very old tokens have
+   * no stamp at all; they would survive password changes, so they are refused
+   * too (the person signs in once more). AUTH_ALLOW_UNSTAMPED_TOKENS=true lets
+   * them through while a release rolls out.
+   */
   private stampMatches(payload: any, user: { password?: string }): boolean {
-    return !payload.pv || payload.pv === passwordStamp(user.password);
+    if (!payload.pv) return String(process.env.AUTH_ALLOW_UNSTAMPED_TOKENS || '').toLowerCase() === 'true';
+    return payload.pv === passwordStamp(user.password);
   }
 }

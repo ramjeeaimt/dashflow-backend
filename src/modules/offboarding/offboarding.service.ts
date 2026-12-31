@@ -12,6 +12,10 @@ import { Employee } from '../employees/employee.entity';
 import { User } from '../users/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { evictAuthUser } from '../auth/jwt.strategy';
+import { isAdminRole, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
+import { CompanyAsset, EmployeeOnboarding, PerformanceReview } from '../hr/hr.entities';
+import { LeavePolicyService } from '../hr/leave-policy.service';
+import { Leave } from '../leaves/leave.entity';
 import {
   EmployeeExit,
   ExitChecklistItem,
@@ -39,7 +43,6 @@ const DEFAULT_CHECKLIST: Array<Pick<ExitChecklistItem, 'key' | 'label'>> = [
   { key: 'documents_issued', label: 'Relieving & experience letters issued' },
 ];
 
-const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
 
 // Exit types after which the employee record is marked "terminated"; every
 // other exit marks it "inactive". Both are hidden from default employee lists.
@@ -69,12 +72,79 @@ export class OffboardingService {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly notificationsService: NotificationsService,
+    @InjectRepository(CompanyAsset)
+    private readonly assetRepo: Repository<CompanyAsset>,
+    @InjectRepository(PerformanceReview)
+    private readonly reviewRepo: Repository<PerformanceReview>,
+    @InjectRepository(EmployeeOnboarding)
+    private readonly onboardingRepo: Repository<EmployeeOnboarding>,
+    private readonly leavePolicy: LeavePolicyService,
+    @InjectRepository(Leave)
+    private readonly leaveRepo: Repository<Leave>,
   ) {}
+
+  /** Is this login an admin of that company (its own or a global "admin" role)? */
+  private async isAdminOf(userId: string | null | undefined, companyId: string) {
+    if (!userId) return false;
+    const u = await this.userRepo.findOne({ where: { id: userId }, relations: ['roles'] });
+    return (u?.roles || []).some(
+      (r: any) => (!r.companyId || r.companyId === companyId) && isAdminRole(r, companyId),
+    );
+  }
+
+  /** Push + email to one login, never to the person who acted. */
+  private async notifyUser(companyId: string, userId: string | null | undefined, actorId: string | undefined, title: string, message: string, metadata: any) {
+    if (!userId || !companyId || userId === actorId) return;
+    try {
+      await this.notificationsService.send({
+        title, message, type: 'both',
+        recipientFilter: 'employees',
+        recipientIds: [userId],
+        companyId,
+        metadata,
+      });
+    } catch (err) {
+      this.logger.warn(`Notification failed: ${err?.message}`);
+    }
+  }
+
+  /** The leaver's reporting manager's login, if any. */
+  private async managerUserId(employee?: Employee | null) {
+    if (!employee?.reportingManagerId) return null;
+    const mgr = await this.employeeRepo.findOne({ where: { id: employee.reportingManagerId } });
+    return mgr?.userId || null;
+  }
+
+  /**
+   * Suggested leave encashment: encashable days left this year x one day's
+   * pay (monthly salary / 30). HR can still change it.
+   */
+  async encashmentSuggestion(user: any, id: string) {
+    const exit = await this.loadOrFail(id);
+    this.assertSameCompany(user, exit.companyId);
+    return this.suggestEncashment(exit);
+  }
+
+  private async suggestEncashment(exit: EmployeeExit) {
+    const emp = exit.employee;
+    if (!emp) return { days: 0, dailyPay: 0, amount: 0 };
+    const year = Number((exit.lastWorkingDay || todayIst()).slice(0, 4));
+    let days = 0;
+    try {
+      const balances = await this.leavePolicy.balancesFor(emp, year, exit.lastWorkingDay || todayIst());
+      days = balances.filter((b) => b.encashable).reduce((sum, b) => sum + Math.max(0, b.available), 0);
+    } catch (err) {
+      this.logger.warn(`Could not read leave balances: ${err?.message}`);
+    }
+    const monthly = Number(String(emp.salary || '0').replace(/[^\d.]/g, '')) || 0;
+    const dailyPay = Math.round((monthly / 30) * 100) / 100;
+    return { days, dailyPay, amount: Math.round(days * dailyPay * 100) / 100 };
+  }
 
   // ── helpers ────────────────────────────────────────────────────────────
 
   private isSuperAdmin(user: any) {
-    return SUPER_ADMIN_EMAILS.includes(String(user?.email || '').toLowerCase());
+    return isPlatformAdmin(user);
   }
 
   private companyOf(user: any): string | undefined {
@@ -208,6 +278,10 @@ export class OffboardingService {
       `${fullName(employee.user)} has submitted a resignation. Requested last day: ${exit.lastWorkingDay}.`,
       { type: 'EXIT_REQUESTED', exitId: exit.id, employeeId: employee.id },
     );
+    await this.notifyUser(employee.companyId, await this.managerUserId(employee), user.id,
+      'Resignation from your team',
+      `${fullName(employee.user)} has submitted a resignation. Requested last day: ${exit.lastWorkingDay}.`,
+      { type: 'EXIT_REQUESTED', exitId: exit.id, employeeId: employee.id });
     return exit;
   }
 
@@ -297,6 +371,9 @@ export class OffboardingService {
     if (employee.userId === user.id) {
       throw new BadRequestException('Use the resignation page to submit your own resignation');
     }
+    if (!isCompanyAdmin(user) && (await this.isAdminOf(employee.userId, employee.companyId))) {
+      throw new ForbiddenException('Only an admin can start an exit for a company admin');
+    }
     if (await this.findOpenExit(employee.id)) {
       throw new ConflictException('This employee already has an exit in progress');
     }
@@ -360,6 +437,10 @@ export class OffboardingService {
       'Resignation accepted',
       `Your resignation has been accepted. Your last working day is ${saved.lastWorkingDay}.`,
     );
+    await this.notifyUser(saved.companyId, await this.managerUserId(saved.employee), user.id,
+      'Resignation accepted',
+      `${fullName(saved.employee?.user)}'s resignation was accepted. Last working day: ${saved.lastWorkingDay}.`,
+      { type: 'EXIT_ACCEPTED', exitId: saved.id, employeeId: saved.employeeId });
     return saved;
   }
 
@@ -420,8 +501,14 @@ export class OffboardingService {
       this.markChecklist(exit, 'exit_interview', true, user);
     }
 
+    const wasPaid = exit.settlement?.status === 'paid';
     if (dto.settlement) {
-      const merged: ExitSettlement = { status: 'pending', ...(exit.settlement || {}), ...dto.settlement };
+      // First settlement: leave encashment starts from the leave balance unless HR typed one.
+      const prefill: Partial<ExitSettlement> = {};
+      if (!exit.settlement && dto.settlement.leaveEncashment === undefined) {
+        prefill.leaveEncashment = (await this.suggestEncashment(exit)).amount;
+      }
+      const merged: ExitSettlement = { status: 'pending', ...prefill, ...(exit.settlement || {}), ...dto.settlement };
       merged.netAmount = this.computeNet(merged);
       if (merged.status === 'paid' && !merged.paidOn) merged.paidOn = todayIst();
       if (merged.status !== 'paid') merged.paidOn = null;
@@ -429,7 +516,14 @@ export class OffboardingService {
       this.markChecklist(exit, 'final_settlement', merged.status === 'paid', user);
     }
 
-    return this.exitRepo.save(exit);
+    const saved = await this.exitRepo.save(exit);
+    if (!wasPaid && saved.settlement?.status === 'paid') {
+      // No amount in the message: pushes show on the lock screen.
+      await this.notifyUser(saved.companyId, saved.employee?.userId, user.id, 'Final settlement paid',
+        `Your full and final settlement was paid on ${saved.settlement.paidOn}. Contact HR for the statement.`,
+        { type: 'EXIT_SETTLEMENT_PAID', exitId: saved.id });
+    }
+    return saved;
   }
 
   private markChecklist(exit: EmployeeExit, key: string, done: boolean, user: any) {
@@ -472,6 +566,17 @@ export class OffboardingService {
         `Checklist incomplete: ${pending.map((i) => i.label).join(', ')}`,
       );
     }
+    // Company assets still issued to the leaver (from HR > Assets).
+    const unreturned = await this.assetRepo.find({ where: { assignedEmployeeId: exit.employeeId, status: 'assigned' } });
+    if (unreturned.length && !dto.force) {
+      throw new BadRequestException(
+        `Assets not returned: ${unreturned.map((a) => a.name + (a.assetTag ? ` (${a.assetTag})` : '')).join(', ')}. Take them back first, or complete anyway.`,
+      );
+    }
+    const leaverIsAdmin = await this.isAdminOf(exit.employee?.userId, exit.companyId);
+    if (leaverIsAdmin && !isCompanyAdmin(user)) {
+      throw new ForbiddenException('Only an admin can complete the exit of a company admin');
+    }
 
     exit.status = 'completed';
     exit.completedAt = new Date();
@@ -484,8 +589,11 @@ export class OffboardingService {
       status: TERMINATED_TYPES.includes(exit.type) ? 'terminated' : 'inactive',
     });
 
-    // Block login — unless they still work for another company on this platform
-    if (!dto.keepLoginActive && exit.employee?.userId) {
+    await this.cleanUpAfterExit(exit);
+
+    // Block login — unless they still work for another company on this platform.
+    // A company admin keeps theirs (same rule as removing an employee).
+    if (!dto.keepLoginActive && exit.employee?.userId && !leaverIsAdmin) {
       const otherActive = await this.employeeRepo.count({
         where: {
           userId: exit.employee.userId,
@@ -500,6 +608,61 @@ export class OffboardingService {
       }
     }
 
+    await this.notifyUser(saved.companyId, exit.employee?.userId, user.id, 'Your exit is complete',
+      `Your exit is complete. Last working day: ${saved.lastWorkingDay}. Thank you for your time with us.`,
+      { type: 'EXIT_COMPLETED', exitId: saved.id });
+    await this.notifyUser(saved.companyId, await this.managerUserId(exit.employee), user.id, 'Team member has left',
+      `${fullName(exit.employee?.user)} has left (last working day ${saved.lastWorkingDay}).`,
+      { type: 'EXIT_COMPLETED', exitId: saved.id, employeeId: saved.employeeId });
+
     return saved;
+  }
+
+  /**
+   * After someone leaves: their direct reports move to the leaver's own
+   * manager, reviews they were giving move with them, their own open
+   * reviews and onboarding are closed, and leave waiting for their approval
+   * goes to HR.
+   */
+  private async cleanUpAfterExit(exit: EmployeeExit) {
+    const leaver = exit.employee;
+    if (!leaver) return;
+    try {
+      const nextManagerId = leaver.reportingManagerId || null;
+      const nextManager = nextManagerId
+        ? await this.employeeRepo.findOne({ where: { id: nextManagerId }, relations: ['user'] })
+        : null;
+      await this.employeeRepo.update(
+        { reportingManagerId: leaver.id },
+        { reportingManagerId: nextManagerId, manager: nextManager ? fullName(nextManager.user) : null } as any,
+      );
+      await this.reviewRepo.update(
+        { reviewerEmployeeId: leaver.id, status: Not('completed') },
+        { reviewerEmployeeId: nextManagerId },
+      );
+      await this.reviewRepo.delete({ employeeId: leaver.id, status: Not('completed') });
+      await this.onboardingRepo.update(
+        { employeeId: leaver.id, status: In(['pending', 'in_progress']) },
+        { status: 'cancelled' },
+      );
+      // Leave requests still waiting for the leaver's first (manager) approval
+      // skip that step and go to HR. Overtime, WFH and corrections follow the
+      // current reporting manager, so moving the reports above covers them.
+      const waiting = await this.leaveRepo.find({
+        where: { managerEmployeeId: leaver.id, managerStatus: 'pending' } as any,
+        select: ['id'],
+      });
+      if (waiting.length) {
+        await this.leaveRepo.update(
+          { id: In(waiting.map((l) => l.id)) },
+          { managerStatus: 'skipped', managerEmployeeId: null } as any,
+        );
+        await this.notifyAdmins(exit.companyId, 'Leave requests need HR',
+          `${fullName(leaver.user)} has left. ${waiting.length} leave request(s) waiting for their approval now need an HR decision.`,
+          { type: 'LEAVE_MANAGER_LEFT', employeeId: leaver.id });
+      }
+    } catch (err) {
+      this.logger.warn(`Exit clean-up was not finished: ${err?.message}`);
+    }
   }
 }

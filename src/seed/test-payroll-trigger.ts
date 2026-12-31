@@ -21,7 +21,7 @@ async function bootstrap() {
 
     try {
         console.log('Triggering createPayroll for employee bee8492e...');
-        const result: any = await financeService.createPayroll(testData as any);
+        const result: any = await financeService.createPayroll(testData as any, null);
         console.log('Payroll record created successfully. ID:', result.id);
         console.log('--- TEST FINISHED. CHECK CONSOLE LOGS FOR NOTIFICATION ACTIVITY ---');
     } catch (error) {

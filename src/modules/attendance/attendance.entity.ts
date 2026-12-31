@@ -7,12 +7,16 @@ import {
   ManyToOne,
   JoinColumn,
   OneToMany,
+  Index,
 } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
 import { Payroll } from '../finance/entities/payroll.entity';
 import { AttendanceOuting } from './attendance-outing.entity';
 
 @Entity('attendance')
+// One row per person per day. Made by migrations/2026-12-31-attendance-geofence-and-unique-day.sql
+// (only when old duplicates are cleaned up); synchronize: false so auto-sync never builds or drops it.
+@Index('UQ_attendance_employee_date', { synchronize: false })
 export class Attendance {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -73,6 +77,10 @@ export class Attendance {
 
   /** Mid-day outings, attached by the service when it returns a record. Not a column. */
   outings?: AttendanceOuting[];
+
+  /** Checked out before the shift end (roster, then the person's shift, then company closing time). Kept apart from status. */
+  @Column({ default: false })
+  leftEarly: boolean;
 
   @Column({ default: false })
   lateDeductionWaived: boolean;

@@ -17,10 +17,11 @@ import {
   RegisterBiometricDto,
   RevokeBiometricDto,
 } from './dto/biometric.dto';
-import { AuthService } from './auth.service';
+import { AuthService, maskEmail, sessionCompany } from './auth.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { UserService } from '../users/user.service';
 import { AuditLogService } from '../audit-logs/audit-log.service';
+import { RateLimit, RateLimitGuard } from './rate-limit.guard';
 import { isPlatformAdmin, isCompanyAdmin, companyIdOf } from '../../common/platform';
 
 @Controller('auth')
@@ -32,17 +33,20 @@ export class AuthController {
   ) { }
   //login endpoint that validates the user's credentials and returns a JWT token if valid. It uses the AuthService to perform the validation and token generation. If the credentials are invalid, it throws an UnauthorizedException.
   @Post('login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit(10)
   async login(@Body() req) {
     const startTime = Date.now();
-    console.log(`[AuthFlow] Login attempt for: ${req.email}`);
+    // Emails are masked in the logs; passwords are never logged.
+    const who = maskEmail(String(req?.email || ''));
 
     const user = await this.authService.validateUser(req.email, req.password);
     if (!user) {
-      console.warn(`[AuthFlow] Invalid credentials for: ${req.email} (Time: ${Date.now() - startTime}ms)`);
+      console.warn(`[AuthFlow] Invalid credentials for: ${who} (Time: ${Date.now() - startTime}ms)`);
       throw new UnauthorizedException('Invalid email or password');
     }
     if (user.isActive === false) {
-      console.warn(`[AuthFlow] Login blocked for deactivated account: ${req.email}`);
+      console.warn(`[AuthFlow] Login blocked for deactivated account: ${who}`);
       throw new UnauthorizedException('Your account has been deactivated. Please contact your HR team.');
     }
     if (!isPlatformAdmin(user) && (user.company?.status === 'blocked' || user.company?.isDeleted)) {
@@ -50,7 +54,7 @@ export class AuthController {
     }
 
     const response = await this.authService.login(user);
-    console.log(`[AuthFlow] Login SUCCESS for: ${req.email} (Time: ${Date.now() - startTime}ms)`);
+    console.log(`[AuthFlow] Login SUCCESS for: ${who} (Time: ${Date.now() - startTime}ms)`);
     return response;
   }
 
@@ -89,13 +93,22 @@ export class AuthController {
       throw new BadRequestException('That account is deactivated.');
     }
 
+    // Filed under the company that was looked into, not the actor's own.
+    const actedOn = platform ? target.company?.id || null : companyIdOf(req.user);
     await this.auditLogService
-      .log(requester.id, 'impersonate', 'user', {
-        targetUserId: target.id,
-        targetEmail: target.email,
-        targetCompanyId: target.company?.id || null,
-        byPlatformAdmin: platform,
-      })
+      .log(
+        requester.id,
+        'impersonate',
+        'user',
+        {
+          targetUserId: target.id,
+          targetEmail: target.email,
+          targetCompanyId: actedOn,
+          byPlatformAdmin: platform,
+        },
+        req.ip,
+        actedOn,
+      )
       .catch(() => undefined);
 
     return this.authService.impersonate(
@@ -114,18 +127,24 @@ export class AuthController {
   }
 
   @Post('register')
+  @UseGuards(RateLimitGuard)
+  @RateLimit(5)
   async register(@Body() body: any) {
     return this.authService.register(body);
   }
 
   /** Public: used during registration to block Continue when email is taken. */
   @Post('check-email')
+  @UseGuards(RateLimitGuard)
+  @RateLimit(20)
   async checkEmail(@Body('email') email: string) {
     return this.authService.checkEmailAvailable(email);
   }
 
   /** Step 1 — create admin account (returns token). */
   @Post('register/account')
+  @UseGuards(RateLimitGuard)
+  @RateLimit(5)
   async registerAccount(@Body() body: any) {
     return this.authService.registerAccount(body);
   }
@@ -134,6 +153,11 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Post('register/company')
   async registerCompany(@Request() req, @Body() body: any) {
+    // With a company already there this edits its settings: admins only.
+    if (companyIdOf(req.user)) {
+      this.assertCompanyAdmin(req, 'changing company settings');
+      return this.authService.updateRegistrationCompany(req.user.id, body, companyIdOf(req.user));
+    }
     return this.authService.registerCompany(req.user.id, body);
   }
 
@@ -141,7 +165,17 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Patch('register/company')
   async updateRegistrationCompany(@Request() req, @Body() body: any) {
-    return this.authService.updateRegistrationCompany(req.user.id, body);
+    this.assertCompanyAdmin(req, 'changing company settings');
+    return this.authService.updateRegistrationCompany(req.user.id, body, companyIdOf(req.user));
+  }
+
+  /** Company settings belong to the active company's admin, in their own session. */
+  private assertCompanyAdmin(req: any, doing: string) {
+    this.assertOwnSession(req, doing);
+    // req.user.roles holds only the active company's roles (see JwtStrategy).
+    if (!isCompanyAdmin(req.user)) {
+      throw new ForbiddenException('Only a company admin can change company settings.');
+    }
   }
 
   @UseGuards(JwtAuthGuard)
@@ -174,12 +208,14 @@ export class AuthController {
       lastName: user.lastName,
       name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
       phone: user.phone,
-      company: user.company,
-      companies: user.companies || [],
+      company: sessionCompany(user.company),
+      companies: (user.companies || []).map(sessionCompany),
       department: user.department,
       role: user.roles?.[0]?.name || 'Employee',
       roles: user.roles,
       permissions: this.authService.flattenPermissions(user),
+      // A new email waiting for the code sent to the current address.
+      pendingEmail: user.pendingEmail || null,
     };
   }
 
@@ -188,7 +224,51 @@ export class AuthController {
   @Patch('profile')
   async updateProfile(@Request() req, @Body() body: any) {
     // req.user is the full User entity from JwtStrategy
-    return this.userService.updateProfile(req.user.id, body);
+    this.assertOwnSession(req, 'changing the profile');
+    const { user, requestedEmail } = await this.userService.updateProfile(req.user.id, body);
+    // A new email only applies after the code sent to the old address is confirmed.
+    const emailChange = requestedEmail
+      ? await this.authService.startEmailChange(req.user.id, requestedEmail)
+      : null;
+    return {
+      ...(user as any).toJSON(),
+      company: sessionCompany(user.company),
+      companies: (user.companies || []).map(sessionCompany),
+      ...(emailChange
+        ? {
+            emailChange,
+            message: `We sent a code to ${emailChange.sentTo}. Enter it to finish changing your email.`,
+          }
+        : {}),
+    };
+  }
+
+  /** Finish an email change with the code sent to the old address. */
+  @UseGuards(JwtAuthGuard, RateLimitGuard)
+  @RateLimit(10)
+  @Post('profile/email/confirm')
+  async confirmEmailChange(@Request() req, @Body('code') code: string) {
+    this.assertOwnSession(req, 'changing the email');
+    const result = await this.authService.confirmEmailChange(req.user.id, code);
+    this.auditLogService
+      .log(req.user.id, 'EMAIL_CHANGED', 'user', { userId: req.user.id, from: req.user.email, to: result.email }, req.ip, companyIdOf(req.user))
+      .catch(() => undefined);
+    return result;
+  }
+
+  @UseGuards(JwtAuthGuard, RateLimitGuard)
+  @RateLimit(5)
+  @Post('profile/email/resend')
+  async resendEmailChange(@Request() req) {
+    this.assertOwnSession(req, 'changing the email');
+    return this.authService.resendEmailChange(req.user.id);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('profile/email/cancel')
+  async cancelEmailChange(@Request() req) {
+    this.assertOwnSession(req, 'changing the email');
+    return this.authService.cancelEmailChange(req.user.id);
   }
 
   // Change own password (admin or any logged-in user)
@@ -196,7 +276,16 @@ export class AuthController {
   @Patch('change-password')
   async changePassword(@Request() req, @Body() dto: ChangePasswordDto) {
     this.assertOwnSession(req, 'changing the password');
-    return this.authService.changeOwnPassword(req.user.id, dto.newPassword, req.user.company);
+    const result = await this.authService.changeOwnPassword(
+      req.user.id,
+      dto.currentPassword,
+      dto.newPassword,
+      req.user.company,
+    );
+    this.auditLogService
+      .log(req.user.id, 'PASSWORD_CHANGED', 'user', { userId: req.user.id }, req.ip, companyIdOf(req.user))
+      .catch(() => undefined);
+    return result;
   }
 
   /** Record Face ID or a fingerprint for this phone. The biometric stays on the device. */
@@ -216,11 +305,14 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Post('biometric/revoke')
   async revokeBiometric(@Request() req, @Body() dto: RevokeBiometricDto) {
+    this.assertOwnSession(req, 'turning off biometric login');
     return this.authService.revokeBiometric(req.user.id, dto?.deviceId);
   }
 
   /** Sign in with the secret this phone saved after Face ID or a fingerprint. */
   @Post('biometric/login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit(10)
   async loginWithBiometric(@Body() dto: BiometricLoginDto) {
     return this.authService.loginWithBiometric(dto);
   }

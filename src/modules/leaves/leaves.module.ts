@@ -1,7 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { LeavesService } from './leaves.service';
-import { EmailService } from './email.service';
 import { LeavesController } from './leaves.controller';
 import { Leave } from './leave.entity';
 import { Employee } from '../employees/employee.entity';
@@ -15,7 +14,8 @@ import { HrModule } from '../hr/hr.module';
 @Module({
   imports: [TypeOrmModule.forFeature([Leave, Employee, Attendance]), NotificationsModule, MailModule, HrModule],
   controllers: [LeavesController],
-  providers: [LeavesService, EmailService, LeaveListener],
-  exports: [LeavesService, EmailService],
+  // The old leaves EmailService (own SMTP, TLS check off) is no longer loaded; mail goes through MailModule.
+  providers: [LeavesService, LeaveListener],
+  exports: [LeavesService],
 })
 export class LeavesModule {}

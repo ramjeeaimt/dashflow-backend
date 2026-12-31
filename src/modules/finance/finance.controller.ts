@@ -18,40 +18,14 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 import type { Response } from 'express';
+import { companyIdOf, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
+
+/** Company the caller may act in; `null` means a platform admin (any company). */
+const actingCompany = (user: any): string | null => (isPlatformAdmin(user) ? null : companyIdOf(user) || '');
 import { Attendance } from '../attendance/attendance.entity';
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
-// Case-insensitive so DB role casing (e.g. 'ADMIN', 'HR Manager') still matches.
-const MANAGEMENT_ROLES = ['admin', 'super admin', 'manager', 'hr manager'];
-const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
-
-/**
- * A payroll-privileged user may read the WHOLE company's payroll (all employees,
- * including drafts). This is any admin/manager: a super-admin email, a management
- * role (case-insensitive), or a payroll permission stronger than plain `read`
- * (manage/create/update/delete, or on resource `all`). A plain employee who only
- * has `read payroll` is NOT privileged and is scoped to their own finalized slips.
- */
-function isPayrollPrivileged(user: any): boolean {
-  if (!user) return false;
-  if (SUPER_ADMIN_EMAILS.includes((user.email || '').toLowerCase())) return true;
-
-  const roles = user.roles || [];
-  if (roles.some((r: any) => MANAGEMENT_ROLES.includes((r?.name || '').toLowerCase()))) {
-    return true;
-  }
-
-  // Consider BOTH direct user permissions and permissions inherited from roles.
-  // (`user.permissions` is only the direct many-to-many; role grants live on
-  // `user.roles[].permissions`, which is where an Admin's payroll rights sit.)
-  const rolePerms = roles.flatMap((r: any) => r?.permissions || []);
-  const perms = [...(user.permissions || []), ...rolePerms];
-  return perms.some(
-    (p: any) =>
-      (p.resource === 'payroll' || p.resource === 'all') &&
-      ['manage', 'create', 'update', 'delete'].includes((p.action || '').toLowerCase()),
-  );
-}
+import { isPayrollPrivileged } from './payroll-access';
 
 @Controller('finance')
 @UseGuards(JwtAuthGuard, AbilitiesGuard)
@@ -61,15 +35,17 @@ export class FinanceController {
   @Post('payroll')
   @CheckAbilities({ action: Action.Create, subject: 'payroll' })
 
-  createPayroll(@Body() data: any) {
-
-    console.log(" BODY:", data);
-    return this.financeService.createPayroll(data);
+  createPayroll(@Body() data: any, @Request() req: any) {
+    // Company comes from the employee, checked against the caller's company
+    // (a platform admin may add one for any company).
+    return this.financeService.createPayroll(data, actingCompany(req.user));
   }
 
 
   @Post('payroll/pay')
-  markAsPaid(@Body() body: { payrollId: string }) {
+  @CheckAbilities({ action: Action.Update, subject: 'payroll' })
+  async markAsPaid(@Body() body: { payrollId: string }, @Request() req: any) {
+    await this.financeService.assertPayrollInCompany(body?.payrollId, actingCompany(req.user));
     return this.financeService.markPayrollPaid(body.payrollId);
   }
 
@@ -87,7 +63,7 @@ export class FinanceController {
     @Request() req?: any
   ) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
+    const isSuperAdmin = isPlatformAdmin(user);
 
     // Only privileged callers may read the whole company's payroll. A plain
     // employee (has `read payroll` but not manage/create/update) is hard-scoped
@@ -122,7 +98,11 @@ export class FinanceController {
   @Post('expenses')
   @CheckAbilities({ action: Action.Create, subject: 'expense' })
   createExpense(@Request() req, @Body() data: any) {
-    return this.financeService.createExpense(data, req.user.id);
+    // Own company only; a platform admin may name one.
+    const company = actingCompany(req.user);
+    const companyId = company === null ? data?.companyId : company;
+    if (!companyId) throw new BadRequestException('companyId is required');
+    return this.financeService.createExpense({ ...data, companyId }, req.user.id);
   }
 
   @Get('expenses')
@@ -140,7 +120,7 @@ export class FinanceController {
     @Request() req?: any
   ) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
+    const isSuperAdmin = isPlatformAdmin(user);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
     return this.financeService.findAllExpenses(finalCompanyId, currency, {
       startDate,
@@ -155,13 +135,15 @@ export class FinanceController {
 
   @Patch('expenses/:id')
   @CheckAbilities({ action: Action.Update, subject: 'expense' })
-  updateExpense(@Param('id') id: string, @Body() data: any) {
+  async updateExpense(@Param('id') id: string, @Body() data: any, @Request() req: any) {
+    await this.financeService.assertExpenseInCompany(id, actingCompany(req.user));
     return this.financeService.updateExpense(id, data);
   }
 
   @Delete('expenses/:id')
   @CheckAbilities({ action: Action.Delete, subject: 'expense' })
-  deleteExpense(@Param('id') id: string) {
+  async deleteExpense(@Param('id') id: string, @Request() req: any) {
+    await this.financeService.assertExpenseInCompany(id, actingCompany(req.user));
     return this.financeService.deleteExpense(id);
   }
 
@@ -179,6 +161,8 @@ export class FinanceController {
       if (!owned) {
         throw new ForbiddenException('You can only view your own payslip.');
       }
+    } else {
+      await this.financeService.assertPayrollInCompany(payrollId, actingCompany(user));
     }
 
     const pdfBuffer = await this.financeService.generatePayrollSlip(payrollId);
@@ -192,9 +176,12 @@ export class FinanceController {
   }
 
   @Post('generate')
-  generatePayroll(
-    @Body() body: { attendanceId: string; month: number; year: number }
+  @CheckAbilities({ action: Action.Create, subject: 'payroll' })
+  async generatePayroll(
+    @Body() body: { attendanceId: string; month: number; year: number },
+    @Request() req: any,
   ) {
+    await this.financeService.assertAttendanceInCompany(body?.attendanceId, actingCompany(req.user));
     return this.financeService.generatePayroll(body);
   }
 
@@ -205,27 +192,36 @@ export class FinanceController {
     @Body() body: { month: number; year: number; companyId?: string; employeeId?: string }
   ) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
+    const isSuperAdmin = isPlatformAdmin(user);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : body.companyId;
 
     if (!finalCompanyId) {
-      throw new Error('Company ID is required for bulk generation');
+      throw new BadRequestException('Company ID is required for bulk generation');
+    }
+    const month = Number(body?.month);
+    const year = Number(body?.year);
+    if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 2000) {
+      throw new BadRequestException('Choose a valid month and year');
     }
 
-    return this.financeService.generateMonthlyPayroll(body.month, body.year, finalCompanyId, body.employeeId);
+    return this.financeService.generateMonthlyPayroll(month, year, finalCompanyId, body.employeeId);
   }
 
   @Post('generate-single')
-  generateSingle(@Body() body: { attendanceId: string }) {
+  @CheckAbilities({ action: Action.Create, subject: 'payroll' })
+  async generateSingle(@Body() body: { attendanceId: string }, @Request() req: any) {
+    await this.financeService.assertAttendanceInCompany(body?.attendanceId, actingCompany(req.user));
     return this.financeService.generatePayrollSingle(body.attendanceId);
   }
 
   @Put('payroll/:id/custom-html')
   @CheckAbilities({ action: Action.Update, subject: 'payroll' })
-  saveCustomHtml(
+  async saveCustomHtml(
     @Param('id') id: string,
-    @Body() body: { customPayslipHtml: string; customEmailBodyHtml: string }
+    @Body() body: { customPayslipHtml: string; customEmailBodyHtml: string },
+    @Request() req: any,
   ) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
     return this.financeService.saveCustomHtml(id, body.customPayslipHtml, body.customEmailBodyHtml);
   }
 
@@ -241,7 +237,7 @@ export class FinanceController {
     @Request() req?: any
   ) {
     const user = req.user;
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(user.email);
+    const isSuperAdmin = isPlatformAdmin(user);
     const finalCompanyId = (!isSuperAdmin && user.company?.id) ? user.company.id : companyId;
     return this.financeService.getFinancialSummary(finalCompanyId, month, year, currency, startDate, endDate);
   }
@@ -255,9 +251,7 @@ export class FinanceController {
     @Query('employeeId') employeeId: string,
     @Request() req: any,
   ) {
-    const isSuperAdmin = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes(
-      (req.user?.email || '').toLowerCase(),
-    );
+    const isSuperAdmin = isPlatformAdmin(req.user);
     const finalCompanyId = (!isSuperAdmin && req.user?.company?.id) ? req.user.company.id : companyId || req.user?.company?.id;
     if (!finalCompanyId) throw new BadRequestException('companyId is required');
     return this.financeService.listSalaryHolds(finalCompanyId, { state, employeeId });
@@ -266,11 +260,12 @@ export class FinanceController {
   /** Pay out a held salary. Before the release date only with force: true. */
   @Post('payroll/:id/release-hold')
   @CheckAbilities({ action: Action.Update, subject: 'payroll' })
-  releaseHold(
+  async releaseHold(
     @Param('id') id: string,
     @Body() body: { status?: 'draft' | 'paid'; notes?: string; force?: boolean },
     @Request() req: any,
   ) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
     return this.financeService.releaseHold(id, body, req.user);
   }
 
@@ -285,34 +280,63 @@ export class FinanceController {
     if (!payroll) {
       throw new NotFoundException('Payroll not found');
     }
-    const privileged = isPayrollPrivileged(user) || ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'].includes((user.email || '').toLowerCase());
+    const privileged = isPayrollPrivileged(user);
     if (!privileged) {
       const owned = await this.financeService.isPayrollOwnedBy(id, user.id);
       if (!owned) {
         throw new ForbiddenException('You are not authorized to view this payroll.');
       }
+    } else {
+      await this.financeService.assertPayrollInCompany(id, actingCompany(user));
     }
     return payroll;
   }
 
   @Patch('payroll/:id')
   @CheckAbilities({ action: Action.Update, subject: 'payroll' })
-  updatePayroll(@Param('id') id: string, @Body() data: any) {
+  async updatePayroll(@Param('id') id: string, @Body() data: any, @Request() req: any) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
     return this.financeService.updatePayroll(id, data);
   }
 
   @Post('payroll/:id/send')
   @CheckAbilities({ action: Action.Update, subject: 'payroll' })
-  finalizeAndSendPayroll(
+  async finalizeAndSendPayroll(
     @Param('id') id: string,
-    @Body() body: { payslipHtml: string; emailBodyHtml: string }
+    @Body() body: { payslipHtml: string; emailBodyHtml: string },
+    @Request() req: any,
   ) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
     return this.financeService.finalizeAndSendPayroll(id, body.payslipHtml, body.emailBodyHtml);
+  }
+
+  /** Email the payslip PDF (website "Send email"). A paid payslip gets a copy; nothing on it changes. */
+  @Post('payroll/:id/send-email')
+  @CheckAbilities({ action: Action.Update, subject: 'payroll' })
+  async sendPayrollEmail(
+    @Param('id') id: string,
+    @Body() body: { customHtml?: string; notes?: string },
+    @Request() req: any,
+  ) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
+    return this.financeService.sendPayrollEmail(id, body?.customHtml, body?.notes);
+  }
+
+  /** Move a sent or paid payslip back to draft (admin only, when the company allows it). */
+  @Post('payroll/:id/reopen')
+  @CheckAbilities({ action: Action.Update, subject: 'payroll' })
+  async reopenPayroll(@Param('id') id: string, @Body() body: { reason?: string }, @Request() req: any) {
+    if (!isCompanyAdmin(req.user)) {
+      throw new ForbiddenException('Only an admin can reopen a payslip.');
+    }
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
+    return this.financeService.reopenPayroll(id, body?.reason || '', req.user);
   }
 
   @Delete('payroll/:id')
   @CheckAbilities({ action: Action.Delete, subject: 'payroll' })
-  deletePayroll(@Param('id') id: string) {
+  async deletePayroll(@Param('id') id: string, @Request() req: any) {
+    await this.financeService.assertPayrollInCompany(id, actingCompany(req.user));
     return this.financeService.deletePayroll(id);
   }
 }

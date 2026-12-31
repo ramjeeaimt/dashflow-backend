@@ -17,6 +17,7 @@ import { WFHRequestsService } from './wfh-requests.service';
 import { CreateWFHRequestDto, UpdateWFHRequestStatusDto } from './dto/wfh-request.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { HrContext } from '../hr/hr.common';
+import { isCompanyAdmin } from '../../common/platform';
 
 /** Work-from-home requests follow the same access rules as leave. */
 @Controller('wfh-requests')
@@ -66,7 +67,11 @@ export class WFHRequestsController {
     }
     const request = await this.wfhRequestsService.findOne(id);
     await this.hr.editableEmployee(req.user, request.employeeId, 'leave');
-    return this.wfhRequestsService.updateStatus(id, updateDto);
+    // Nobody approves their own request (company admin / platform team exempt, as for leave)
+    if (request.employee?.userId === req.user?.id && !isCompanyAdmin(req.user) && !this.hr.isSuperAdmin(req.user)) {
+      throw new ForbiddenException('You cannot approve or reject your own request. Your manager or another HR person must decide it.');
+    }
+    return this.wfhRequestsService.updateStatus(id, updateDto, req.user?.id);
   }
 
   @Delete(':id')
@@ -76,6 +81,6 @@ export class WFHRequestsController {
     if (!this.hr.managesRecords(req.user, 'leave') && request.status !== 'PENDING') {
       throw new BadRequestException('Only a pending request can be withdrawn');
     }
-    return this.wfhRequestsService.delete(id);
+    return this.wfhRequestsService.delete(id, req.user?.id);
   }
 }

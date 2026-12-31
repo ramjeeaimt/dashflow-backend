@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomInt } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import { JwtService } from '@nestjs/jwt';
 import { BiometricCredential } from './biometric-credential.entity';
@@ -18,8 +18,41 @@ import { UserService } from '../users/user.service';
 import { AccessControlService } from '../access-control/access-control.service';
 import { DesignationService } from '../designations/designation.service';
 import { EmployeeService } from '../employees/employee.service';
-import { isPlatformAdmin, isPlatformEmail } from '../../common/platform';
-import { IMPERSONATION_TTL, passwordStamp } from './token.util';
+import {
+  companyIdOf,
+  isAdminRole,
+  isPlatformAdmin,
+  isPlatformEmail,
+  rolesInCompany,
+} from '../../common/platform';
+import { IMPERSONATION_TTL, otpHash, passwordStamp, sameText } from './token.util';
+import { MailService, escapeHtml } from '../mail/mail.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { evictAuthUser } from './auth-cache';
+
+/** Email change: the code sent to the old address lasts this long, with this many tries. */
+const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_CODE_TRIES = 5;
+
+/** Company columns a login or profile reply never carries (payment history, big templates). */
+const LOGIN_HIDDEN_COMPANY_FIELDS = [
+  'planHistory', 'planRequest', 'payslipEmailTemplate', 'salaryEmailBodyTemplate', 'users',
+];
+
+/** The company as every member's session sees it. Admin screens load the full record. */
+export function sessionCompany(company: any) {
+  if (!company || typeof company !== 'object') return company ?? null;
+  const out: any = { ...company };
+  for (const key of LOGIN_HIDDEN_COMPANY_FIELDS) delete out[key];
+  return out;
+}
+
+/** a***@example.com: enough to recognise, not enough to copy. */
+export function maskEmail(email: string): string {
+  const [name, domain] = String(email || '').split('@');
+  if (!domain) return '***';
+  return `${name.slice(0, 1)}***@${domain}`;
+}
 
 /** Kept inside "sign in as" tokens: who is behind it, and how far they may go. */
 export interface Impersonation {
@@ -38,6 +71,8 @@ export class AuthService {
     private employeeService: EmployeeService,
     @InjectRepository(BiometricCredential)
     private biometricRepo: Repository<BiometricCredential>,
+    private mailService: MailService,
+    private notificationsService: NotificationsService,
   ) { }
 
   async validateUser(email: string, pass: string): Promise<any> {
@@ -48,11 +83,11 @@ export class AuthService {
     return { ...user, loginRole: this.loginRoleOf(user) };
   }
 
-  /** Which home screen the client opens. Never used to grant access. */
+  /** Which home screen the client opens, from roles only. Never used to grant access. */
   private loginRoleOf(user: any): 'superadmin' | 'admin' | 'employee' {
-    const has = (name: string) => user.roles?.some((r: any) => r.name?.trim().toUpperCase() === name);
-    if (user.email === 'admin@difmo.com' || has('SUPER ADMIN')) return 'superadmin';
-    if (user.email === 'pritam@difmo.com' || has('ADMIN')) return 'admin';
+    if (isPlatformAdmin(user)) return 'superadmin';
+    const companyId = companyIdOf(user);
+    if (rolesInCompany(user, companyId).some((r: any) => isAdminRole(r, companyId))) return 'admin';
     return 'employee';
   }
 
@@ -81,8 +116,8 @@ export class AuthService {
         lastName: user.lastName,
         name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
         phone: user.phone,
-        company: user.company,
-        companies: user.companies || [],
+        company: sessionCompany(user.company),
+        companies: (user.companies || []).map(sessionCompany),
         role: user.roles?.[0]?.name || 'Employee',
         roles: user.roles,
         permissions: this.flattenPermissions(user),
@@ -110,16 +145,31 @@ export class AuthService {
   }
 
   // Change own password (admin or any logged-in user)
-  async changeOwnPassword(userId: string, newPassword: string, activeCompany?: any) {
+  async changeOwnPassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    activeCompany?: any,
+  ) {
     const user = await this.userService.findById(userId);
     if (!user) {
-      throw new Error('User not found');
+      throw new NotFoundException('User not found');
+    }
+    // A stolen token or an open laptop must not be enough to lock the owner out.
+    if (
+      typeof currentPassword !== 'string' ||
+      !currentPassword ||
+      !user.password ||
+      !(await bcrypt.compare(currentPassword, user.password))
+    ) {
+      throw new BadRequestException('Your current password is not correct.');
     }
     const hashed = await bcrypt.hash(newPassword, 10);
     user.password = hashed;
     await this.userService.saveUser(user);
     // A new password signs every phone out of biometric login.
     await revokeBiometricsForUser(this.biometricRepo, userId);
+    this.notifyPasswordChanged(user, activeCompany?.id || user.company?.id);
     // Every other login ends here; this one carries on with the new token.
     const session = await this.login({
       ...user,
@@ -127,6 +177,43 @@ export class AuthService {
       loginRole: this.loginRoleOf(user),
     });
     return { message: 'Password updated successfully', access_token: session.access_token };
+  }
+
+  /**
+   * Security notice to the account owner (the main warning of a takeover). The
+   * owner is the only recipient on purpose. Never blocks the change itself.
+   */
+  private notifySelf(user: any, companyId: string | null | undefined, title: string, message: string, type: string) {
+    if (!user?.id || !companyId) {
+      // No company yet (fresh sign-up): plain email only.
+      if (user?.email) {
+        this.mailService
+          .sendCustomEmail({ to: user.email, subject: title, html: `<p>${escapeHtml(message)}</p>` })
+          .catch(() => undefined);
+      }
+      return;
+    }
+    this.notificationsService
+      .send({
+        title,
+        message,
+        type: 'both',
+        recipientFilter: 'custom',
+        recipientIds: [user.id],
+        companyId,
+        metadata: { type },
+      })
+      .catch(() => undefined);
+  }
+
+  notifyPasswordChanged(user: any, companyId?: string | null) {
+    this.notifySelf(
+      user,
+      companyId,
+      'Your password was changed',
+      'The password of your account was just changed. If this was not you, reset your password now and tell your company admin.',
+      'PASSWORD_CHANGED',
+    );
   }
 
   /** Record this phone's Face ID or fingerprint. The biometric itself stays on the phone. */
@@ -149,7 +236,17 @@ export class AuthService {
     row.secretHash = secretHash;
     row.revokedAt = null;
     row.lastUsedAt = null;
+    const isNewPhone = !row.id;
     const saved = await this.biometricRepo.save(row);
+    if (isNewPhone) {
+      this.notifySelf(
+        user,
+        user.company?.id,
+        'Biometric login turned on for a new phone',
+        `Face ID or fingerprint login was turned on for a new ${dto.platform === 'other' ? '' : `${dto.platform} `}phone on your account. If this was not you, change your password now.`,
+        'NEW_BIOMETRIC_DEVICE',
+      );
+    }
     return {
       credentialId: saved.id,
       secret,
@@ -282,46 +379,21 @@ export class AuthService {
 
   async getMyWorkspaces(userId: string) {
     const user = await this.userService.findById(userId);
-    if (!user) throw new Error('User not found');
+    if (!user) throw new NotFoundException('User not found');
 
-    console.log(`[AuthService] Fetching workspaces for user: ${user.email}`);
-    console.log(`[AuthService] Associated company IDs:`, user.companies?.map(c => c.id));
     const companyIds: string[] = [];
-    if (user.company?.id) {
-      companyIds.push(user.company.id);
+    if (user.company?.id) companyIds.push(user.company.id);
+    for (const c of user.companies || []) {
+      if (!companyIds.includes(c.id)) companyIds.push(c.id);
     }
-    for (const c of (user.companies || [])) {
-      if (!companyIds.includes(c.id)) {
-        companyIds.push(c.id);
-      }
-    }
-    if (companyIds.length === 0) {
-      return [];
-    }
+    if (companyIds.length === 0) return [];
 
-    const companies = await Promise.all(
-      companyIds.map(async (id) => {
-        console.log(`[AuthService] Fetching details for company ID: ${id}`);
-        const company = await this.companyService.findById(id);
-        if (!company) {
-          console.warn(`[AuthService] Company not found for ID: ${id}`);
-          return null;
-        }
-        console.log(`[AuthService] Found company: ${company.name}, users: ${company.users?.length}`);
-        // Never send user rows (they carry password hashes) — counts only.
-        const { users, ...safe } = company as any;
-        return {
-          ...safe,
-          totalEmployees: users?.length || 0,
-          totalDepartments: company.departments?.length || 0,
-        };
-      })
-    );
-
-    const filtered = companies.filter(Boolean);
-    console.log(`[AuthService] Returning ${filtered.length} workspaces`);
-
-    return filtered;
+    const companies = await this.companyService.findManyWithCounts(companyIds);
+    // Same order as before: main company first.
+    return companyIds
+      .map((id) => companies.find((c: any) => c.id === id))
+      .filter(Boolean)
+      .map((c: any) => sessionCompany(c));
   }
 
   async checkEmailAvailable(email: string) {
@@ -358,6 +430,12 @@ export class AuthService {
     if (!email || !data.password || !data.firstName?.trim() || !data.lastName?.trim()) {
       throw new BadRequestException('Name, email, and password are required.');
     }
+    if (typeof data.password !== 'string' || data.password.length < 6) {
+      throw new BadRequestException('Password must be at least 6 characters long');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new BadRequestException('Enter a valid email address.');
+    }
 
     if (isPlatformEmail(email)) {
       throw new BadRequestException('This email cannot be used. Please choose another one.');
@@ -387,8 +465,9 @@ export class AuthService {
     if (!user) throw new BadRequestException('Account not found. Create your account first.');
 
     if (user.company?.id) {
-      // Already has a company — treat as update
-      return this.updateRegistrationCompany(userId, data);
+      // Already has a company: settings changes go through the controller's
+      // admin check (AuthController.registerCompany), never from here.
+      throw new BadRequestException('Your account already has a company.');
     }
 
     if (!data.companyName?.trim()) {
@@ -452,12 +531,19 @@ export class AuthService {
     };
   }
 
-  /** Later steps — patch company fields as the wizard continues. */
-  async updateRegistrationCompany(userId: string, data: any) {
+  /**
+   * Later steps — patch company fields as the wizard continues. `companyId` is
+   * the caller's active company (the controller checks they are its admin).
+   */
+  async updateRegistrationCompany(userId: string, data: any, companyId?: string | null) {
     const user = await this.userService.findById(userId);
     if (!user?.company?.id) {
       throw new BadRequestException('Create your company first.');
     }
+    const targetId = companyId || user.company.id;
+    const belongs =
+      user.company.id === targetId || (user.companies || []).some((c) => c.id === targetId);
+    if (!belongs) throw new ForbiddenException('You are not part of this company.');
 
     const patch: Record<string, any> = {};
     const map: Record<string, string> = {
@@ -490,13 +576,22 @@ export class AuthService {
       return { company: user.company, message: 'Nothing to update' };
     }
 
-    const company = await this.companyService.update(user.company.id, patch);
-    return { company, message: 'Saved' };
+    const company = await this.companyService.update(targetId, patch);
+    return { company: sessionCompany(company), message: 'Saved' };
   }
 
   /** Full one-shot register (kept for compatibility). Prefer step APIs. */
   async register(data: any) {
     try {
+      // Check the company step first, so a failure cannot leave a login with
+      // no company behind (a retry would then say "email already registered").
+      if (!data?.companyName?.trim()) {
+        throw new BadRequestException('Company name is required.');
+      }
+      const companyEmail = String(data.companyEmail || data.email || '').trim().toLowerCase();
+      if (companyEmail && (await this.companyService.findByEmail(companyEmail))) {
+        throw new BadRequestException(`Company with email ${companyEmail} is already registered.`);
+      }
       const account = await this.registerAccount({
         email: data.email,
         password: data.password,
@@ -508,10 +603,136 @@ export class AuthService {
       const userId = account.user?.id;
       if (!userId) throw new BadRequestException('Account creation failed.');
 
-      return this.registerCompany(userId, data);
+      try {
+        return await this.registerCompany(userId, data);
+      } catch (companyError) {
+        // Undo the half-made sign-up so the person can simply try again.
+        await this.userService.removeIfUnattached(userId).catch(() => undefined);
+        throw companyError;
+      }
     } catch (error) {
-      console.error('Registration Error:', error);
+      console.error('Registration Error:', error?.message || error);
       throw error;
     }
+  }
+
+  // ── Email change (code to the OLD address) ─────────────────────────
+
+  /**
+   * Starts an email change: stores the new address and sends a 6-digit code to
+   * the CURRENT address. Nothing changes until confirmEmailChange gets the code,
+   * so a borrowed session or stolen token cannot move the account away.
+   */
+  async startEmailChange(userId: string, newEmail: string) {
+    const user = await this.userService.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+    await this.userService.checkNewEmail(user, newEmail);
+    if (user.pendingEmail === newEmail && user.emailChangeOtpExpires) {
+      const sentAt = new Date(user.emailChangeOtpExpires).getTime() - EMAIL_CODE_TTL_MS;
+      if (Date.now() - sentAt < 30_000) {
+        // Asked twice in a row: keep the code already on its way.
+        return this.emailChangeState(user);
+      }
+    }
+    const code = randomInt(100000, 1000000).toString();
+    user.pendingEmail = newEmail;
+    user.emailChangeOtp = `${EMAIL_CODE_TRIES}:${otpHash(user.id, `email:${newEmail}:${code}`)}`;
+    user.emailChangeOtpExpires = new Date(Date.now() + EMAIL_CODE_TTL_MS);
+    await this.userService.saveUser(user);
+
+    await this.mailService.sendCustomEmail({
+      to: user.email,
+      subject: 'Confirm your new email address',
+      html: `
+        <div style="background:#f8fafc;padding:24px;border-left:4px solid #3b82f6;">
+          <h2 style="color:#0f172a;font-size:20px;font-weight:500;margin:0 0 12px;">Email change code</h2>
+          <p style="margin:0;color:#0f172a;">Someone asked to change the email of your account to <b>${escapeHtml(newEmail)}</b>.
+          Enter this code to confirm. It expires in 10 minutes.</p>
+          <p style="font-size:24px;letter-spacing:4px;margin-top:12px;color:#0f172a;">${code}</p>
+          <p style="margin-top:12px;color:#0f172a;">If this was not you, do not share the code and change your password.</p>
+        </div>`,
+    });
+    return this.emailChangeState(user);
+  }
+
+  /** Sends a fresh code for the change already waiting. */
+  async resendEmailChange(userId: string) {
+    const user = await this.userService.findById(userId);
+    if (!user?.pendingEmail) throw new BadRequestException('There is no email change waiting.');
+    const sentAt = user.emailChangeOtpExpires
+      ? new Date(user.emailChangeOtpExpires).getTime() - EMAIL_CODE_TTL_MS
+      : 0;
+    if (Date.now() - sentAt < 30_000) {
+      throw new BadRequestException('A code was just sent. Please wait a few seconds before asking for another.');
+    }
+    const pending = user.pendingEmail;
+    user.emailChangeOtpExpires = null;
+    await this.userService.saveUser(user);
+    return this.startEmailChange(userId, pending);
+  }
+
+  async cancelEmailChange(userId: string) {
+    const user = await this.userService.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+    user.pendingEmail = null;
+    user.emailChangeOtp = null;
+    user.emailChangeOtpExpires = null;
+    await this.userService.saveUser(user);
+    return { message: 'Email change cancelled.', pendingEmail: null };
+  }
+
+  /** Applies the waiting email change once the code from the old address matches. */
+  async confirmEmailChange(userId: string, code: string) {
+    const user = await this.userService.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+    const stored = user.emailChangeOtp || '';
+    const [triesLeft, hash] = [Number(stored.split(':')[0]), stored.split(':')[1] || ''];
+    const live =
+      user.pendingEmail &&
+      hash &&
+      triesLeft > 0 &&
+      user.emailChangeOtpExpires &&
+      new Date(user.emailChangeOtpExpires) > new Date();
+    if (!live) throw new BadRequestException('The code has expired. Ask for a new one.');
+
+    const typed = String(code || '').trim();
+    if (!typed || !sameText(hash, otpHash(user.id, `email:${user.pendingEmail}:${typed}`))) {
+      user.emailChangeOtp = triesLeft - 1 > 0 ? `${triesLeft - 1}:${hash}` : null;
+      if (!user.emailChangeOtp) user.emailChangeOtpExpires = null;
+      await this.userService.saveUser(user);
+      throw new BadRequestException(
+        triesLeft - 1 > 0 ? 'That code is not correct.' : 'Too many wrong codes. Ask for a new one.',
+      );
+    }
+
+    const oldEmail = user.email;
+    const newEmail = user.pendingEmail as string;
+    // Taken in the meantime?
+    await this.userService.checkNewEmail(user, newEmail);
+    user.email = newEmail;
+    user.pendingEmail = null;
+    user.emailChangeOtp = null;
+    user.emailChangeOtpExpires = null;
+    await this.userService.saveUser(user);
+    evictAuthUser(user.id);
+
+    // Tell the old address, which may belong to the real owner.
+    this.mailService
+      .sendCustomEmail({
+        to: oldEmail,
+        subject: 'Your account email was changed',
+        html: `<p>The email of your account was changed to <b>${escapeHtml(newEmail)}</b>. If this was not you, contact your company admin now.</p>`,
+      })
+      .catch(() => undefined);
+    return { message: 'Email updated.', email: newEmail, pendingEmail: null };
+  }
+
+  private emailChangeState(user: any) {
+    return {
+      pending: true,
+      newEmail: user.pendingEmail,
+      sentTo: maskEmail(user.email),
+      expiresInMinutes: Math.round(EMAIL_CODE_TTL_MS / 60000),
+    };
   }
 }

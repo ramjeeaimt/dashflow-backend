@@ -1,4 +1,4 @@
-import { isPlatformAdmin, companyIdOf } from '../../common/platform';
+import { isAdminRole, isPlatformAdmin, companyIdOf, rolesInCompany } from '../../common/platform';
 import { Patch,
   Controller,
   Get,
@@ -10,16 +10,23 @@ import { Patch,
   Query,
   UseGuards,
   Request,
+  BadRequestException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { randomInt } from 'crypto';
 import { EmployeeService } from './employee.service';
 import { MailService } from '../mail/mail.service';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { Action } from '../access-control/ability.factory';
+import { AbilityFactory, Action } from '../access-control/ability.factory';
 import { CheckAbilities } from '../access-control/abilities.decorator';
 import { AbilitiesGuard } from '../access-control/abilities.guard';
+import { sanitizeHtml } from '../notifications/html-sanitize';
+
+/** Text typed by a person, safe to put inside an email's HTML. */
+const escapeHtml = (v: unknown) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 
 @Controller('employees')
 @UseGuards(JwtAuthGuard, AbilitiesGuard)
@@ -27,13 +34,77 @@ export class EmployeeController {
   constructor(
     private readonly employeeService: EmployeeService,
     private readonly mailService: MailService,
+    private readonly abilities: AbilityFactory,
   ) { }
 
   /** Can this user see every employee of their company (not just themself)? */
   private canViewAll(user: any) {
-    return isPlatformAdmin(user) || (user?.roles || []).some((role: any) =>
+    return isPlatformAdmin(user) || rolesInCompany(user).some((role: any) =>
+      isAdminRole(role, companyIdOf(user)) ||
       ['super admin', 'admin', 'ceo', 'cfo', 'manager', 'hr'].includes(String(role?.name || '').toLowerCase()),
     );
+  }
+
+  /**
+   * Salary, address, emergency contacts, documents and access rights are for
+   * HR and admins (anyone who may edit employees), CEO/CFO/Founder, and the
+   * person themself. A manager sees a short work profile of everyone else.
+   */
+  private seesPrivate(user: any) {
+    if (isPlatformAdmin(user)) return true;
+    if (rolesInCompany(user).some((r: any) =>
+      ['ceo', 'cfo', 'founder', 'ceo & founder'].includes(String(r?.name || '').trim().toLowerCase()))) {
+      return true;
+    }
+    try {
+      return this.abilities.createForUser(user).can(Action.Update, 'employee');
+    } catch {
+      return false;
+    }
+  }
+
+  /** The record as this caller may see it. */
+  private present(emp: any, user: any, full = this.seesPrivate(user)) {
+    if (full || (emp?.userId && emp.userId === user?.id)) return this.transformEmployee(emp);
+    return this.briefEmployee(emp);
+  }
+
+  /** Name, team and role at work only: no salary, address, documents or permissions. */
+  private briefEmployee(emp: any) {
+    return {
+      id: emp.id,
+      userId: emp.userId,
+      employeeCode: emp.employeeCode,
+      companyId: emp.companyId,
+      departmentId: emp.departmentId,
+      designationId: emp.designationId,
+      reportingManagerId: emp.reportingManagerId,
+      role: emp.role,
+      branch: emp.branch,
+      employmentType: emp.employmentType,
+      status: emp.status,
+      workFromHome: emp.workFromHome,
+      shiftId: emp.shiftId,
+      startTime: emp.startTime,
+      endTime: emp.endTime,
+      checkInTime: emp.checkInTime,
+      avatar: emp.avatar,
+      isDeleted: emp.isDeleted,
+      leaves: emp.leaves,
+      user: emp.user
+        ? {
+          id: emp.user.id,
+          email: emp.user.email,
+          firstName: emp.user.firstName,
+          lastName: emp.user.lastName,
+          name: `${emp.user.firstName || ''} ${emp.user.lastName || ''}`.trim(),
+          isActive: emp.user.isActive,
+        }
+        : null,
+      company: emp.company ? { id: emp.company.id, name: emp.company.name } : null,
+      department: emp.department ? { id: emp.department.id, name: emp.department.name } : null,
+      designation: emp.designation ? { id: emp.designation.id, name: emp.designation.name } : null,
+    };
   }
 
   /** Loads an employee of the caller's own company, or 404s. */
@@ -85,8 +156,8 @@ export class EmployeeController {
 
     await this.employeeService.assertMayGrant(req.user, { roleIds: body?.roleIds });
 
-    const tempPassword = `Dash@${Math.floor(100000 + Math.random() * 900000)}`;
-    const employeeCode = `INV-${Math.floor(1000 + Math.random() * 9000)}`;
+    const tempPassword = `Dash@${randomInt(100000, 1000000)}`;
+    const employeeCode = await this.employeeService.nextFreeCode(companyId, 'INV-');
 
     const created = await this.employeeService.create({
       email,
@@ -100,12 +171,14 @@ export class EmployeeController {
       designationId: body?.designationId || undefined,
     } as any);
 
-    const inviterName =
-      [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || req.user?.email || 'Your Admin';
-    const companyName = req.user?.company?.name || 'DashFlow Workspace';
+    const inviterName = escapeHtml(
+      [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || req.user?.email || 'Your Admin',
+    );
+    const companyName = escapeHtml(req.user?.company?.name || 'DashFlow Workspace');
+    const safeFirstName = escapeHtml(firstName);
     const loginUrl = 'https://dashflow-frontend.vercel.app/login';
     const noteHtml = body?.customMessage?.trim()
-      ? `<p style="margin:12px 0;padding:12px;background:#f8fafc;border-left:3px solid #6366f1;color:#334155;font-size:13px;">${body.customMessage.trim()}</p>`
+      ? `<p style="margin:12px 0;padding:12px;background:#f8fafc;border-left:3px solid #6366f1;color:#334155;font-size:13px;white-space:pre-line;">${escapeHtml(body.customMessage.trim().slice(0, 2000))}</p>`
       : '';
 
     const html = `<div style="font-family:Inter,Arial,sans-serif;max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
@@ -114,12 +187,12 @@ export class EmployeeController {
     <p style="margin:4px 0 0;font-size:13px;color:#94a3b8;">DashFlow Workspace Invitation</p>
   </div>
   <div style="padding:24px;color:#334155;font-size:14px;line-height:1.6;">
-    <p style="margin:0 0 12px;">Hi <strong>${firstName}</strong>,</p>
+    <p style="margin:0 0 12px;">Hi <strong>${safeFirstName}</strong>,</p>
     <p style="margin:0 0 14px;"><strong>${inviterName}</strong> has invited you to join <strong>${companyName}</strong> on DashFlow.</p>
     ${noteHtml}
     <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;margin:16px 0;font-size:13px;">
       <p style="margin:4px 0;"><strong>Login URL:</strong> <a href="${loginUrl}" style="color:#2563eb;">${loginUrl}</a></p>
-      <p style="margin:4px 0;"><strong>Email:</strong> ${email}</p>
+      <p style="margin:4px 0;"><strong>Email:</strong> ${escapeHtml(email)}</p>
       <p style="margin:4px 0;"><strong>Temporary Password:</strong> <code style="background:#e2e8f0;padding:2px 6px;border-radius:4px;">${tempPassword}</code></p>
     </div>
     <p style="margin:14px 0 0;font-size:12px;color:#64748b;">Please log in and change your password from your profile settings.</p>
@@ -130,19 +203,21 @@ export class EmployeeController {
     try {
       await this.mailService.sendCustomEmail({
         to: email,
-        subject: `Invitation to join ${companyName} on DashFlow`,
+        subject: `Invitation to join ${req.user?.company?.name || 'DashFlow Workspace'} on DashFlow`,
         html,
       });
     } catch {
       emailSent = false;
     }
 
+    // The password goes in the email only. If the email failed, the inviter
+    // gets it once so they can pass it on (there is no other way in).
     return {
       success: true,
-      employee: created,
+      employee: { id: created.id, employeeCode: created.employeeCode, companyId: created.companyId },
       email,
-      tempPassword,
       emailSent,
+      ...(emailSent ? {} : { tempPassword }),
     };
   }
 
@@ -150,9 +225,11 @@ export class EmployeeController {
   @Post('sync-roles')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
   async syncRoles(@Body('companyId') companyId: string, @Request() req: any) {
-    const scope = isPlatformAdmin(req.user) ? companyId : companyIdOf(req.user);
-    if (!scope && !isPlatformAdmin(req.user)) throw new ForbiddenException('No active company.');
-    return this.employeeService.fixEmployeeRoles(scope || undefined);
+    // A repair tool for the platform team, one company at a time.
+    if (!isPlatformAdmin(req.user)) throw new ForbiddenException('Platform admin access required.');
+    const scope = companyId || companyIdOf(req.user);
+    if (!scope) throw new ForbiddenException('Choose the company to fix.');
+    return this.employeeService.fixEmployeeRoles(scope);
   }
 
   @Post('bulk-managers')
@@ -219,7 +296,8 @@ export class EmployeeController {
     }
 
     const employees = await this.employeeService.findAll(query);
-    return employees.map((emp) => this.transformEmployee(emp));
+    const full = this.seesPrivate(user);
+    return employees.map((emp) => this.present(emp, user, full));
   }
 
   @Get(':id')
@@ -229,7 +307,7 @@ export class EmployeeController {
     if (!this.canViewAll(req.user) && employee.userId !== req.user?.id) {
       throw new ForbiddenException('You can only view your own employee record.');
     }
-    return this.transformEmployee(employee);
+    return this.present(employee, req.user);
   }
 
   @Put(':id')
@@ -241,8 +319,10 @@ export class EmployeeController {
   ) {
     const target = await this.inMyCompany(id, req);
     await this.employeeService.assertMayGrant(req.user, updateEmployeeDto, target);
+    await this.employeeService.assertPayChangeAllowed(req.user, target, updateEmployeeDto as any);
+    if (updateEmployeeDto.status !== undefined) await this.employeeService.assertMayChangeStatus(req.user, target);
     if (!isPlatformAdmin(req.user)) delete (updateEmployeeDto as any).companyId;
-    const employee = await this.employeeService.update(id, updateEmployeeDto);
+    const employee = await this.employeeService.update(id, updateEmployeeDto, req.user);
     return employee ? this.transformEmployee(employee) : null;
   }
 
@@ -290,8 +370,9 @@ export class EmployeeController {
   @Patch(':id/status')
   @CheckAbilities({ action: Action.Update, subject: 'employee' })
   async setStatus(@Param('id') id: string, @Body('status') status: string, @Request() req: any) {
-    await this.inMyCompany(id, req);
-    return this.employeeService.setStatus(id, status);
+    const target = await this.inMyCompany(id, req);
+    await this.employeeService.assertMayChangeStatus(req.user, target);
+    return this.employeeService.setStatus(id, status, req.user);
   }
 
   @Post(':id/send-revision-email')
@@ -302,12 +383,17 @@ export class EmployeeController {
     @Request() req: any,
   ) {
     const employee = await this.inMyCompany(id, req);
-    const fallbackEmail = (employee as any)?.user?.email || (employee as any)?.email || (employee as any)?.personalEmail || '';
-    const to = (body?.to || fallbackEmail).trim();
-    const subject = (body?.subject || '').trim();
-    const html = (body?.html || '').trim();
-    if (!to) throw new ForbiddenException('Recipient email address is required.');
-    if (!subject || !html) throw new ForbiddenException('Email subject and body are required.');
+    // Only to this employee: their login email or the personal email on file.
+    const own = [
+      (employee as any)?.user?.email,
+      await this.employeeService.personalEmailOf(employee.id),
+    ].filter(Boolean).map((e: string) => e.trim().toLowerCase());
+    const to = (body?.to || own[0] || '').trim().toLowerCase();
+    const subject = (body?.subject || '').trim().replace(/[\r\n]+/g, ' ').slice(0, 200);
+    const html = sanitizeHtml((body?.html || '').trim());
+    if (!to) throw new BadRequestException('This employee has no email address on file.');
+    if (!own.includes(to)) throw new ForbiddenException("This email can only go to the employee's own email address.");
+    if (!subject || !html) throw new BadRequestException('Email subject and body are required.');
     await this.mailService.sendCustomEmail({ to, subject, html });
     return { success: true, to };
   }
@@ -315,7 +401,8 @@ export class EmployeeController {
   @Delete(':id')
   @CheckAbilities({ action: Action.Delete, subject: 'employee' })
   async remove(@Param('id') id: string, @Request() req: any) {
-    await this.inMyCompany(id, req);
-    return this.employeeService.remove(id);
+    const target = await this.inMyCompany(id, req);
+    await this.employeeService.assertMayChangeStatus(req.user, target);
+    return this.employeeService.remove(id, req.user);
   }
 }

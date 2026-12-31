@@ -4,14 +4,17 @@ import { Invoice } from '../invoices/invoice.entity';
 import { ClientsController } from './clients.controller';
 import { ClientsService } from './clients.service';
 import { Client } from './client.entity';
+import { Company } from '../companies/company.entity';
 import { CompaniesModule } from '../companyGstDocs/copmanies.Gst.modules';
- // 1. Import the Invoice entity
+import { AccessControlModule } from '../access-control/access-control.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
-    // 2. Add Invoice to this array so NestJS creates the "InvoiceRepository"
-    TypeOrmModule.forFeature([Client, Invoice]) ,
-    CompaniesModule
+    TypeOrmModule.forFeature([Client, Invoice, Company]),
+    CompaniesModule,
+    AccessControlModule,
+    NotificationsModule,
   ],
   controllers: [ClientsController],
   providers: [ClientsService],

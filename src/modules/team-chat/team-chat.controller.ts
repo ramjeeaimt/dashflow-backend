@@ -18,6 +18,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { TeamChatService } from './team-chat.service';
+import { CHAT_UPLOAD_MAX_BYTES, checkChatFile, startChatUpload } from '../project-chat/chat-files';
 
 const companyOf = (req: any): string => {
   const id = req.user?.company?.id;
@@ -76,6 +77,11 @@ export class TeamChatController {
     return this.service.removeMember(companyOf(req), id, req.user.id, userId);
   }
 
+  @Post('channels/:id/leave')
+  leaveChannel(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.service.leaveChannel(companyOf(req), id, req.user.id);
+  }
+
   @Get('channels/:id/members')
   getMembers(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     return this.service.getChannelMembers(companyOf(req), id, req.user.id);
@@ -107,17 +113,25 @@ export class TeamChatController {
     return this.service.sendMessage(companyOf(req), id, req.user, body);
   }
 
+  /** Photo, video, audio, PDF or document; type, size and rate rules in chat-files.ts. */
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 50 * 1024 * 1024 } }))
-  async upload(@UploadedFile() file: Express.Multer.File) {
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: CHAT_UPLOAD_MAX_BYTES, files: 1 } }))
+  async upload(@UploadedFile() file: Express.Multer.File, @Request() req: any) {
+    await this.service.assertCanUpload(companyOf(req), req.user.id);
     if (!file) throw new BadRequestException('File is required.');
-    const res = await this.cloudinary.uploadAnyFile(file);
-    return {
-      url: res.secure_url,
-      name: file.originalname,
-      mimeType: file.mimetype,
-      size: file.size,
-    };
+    const mimeType = checkChatFile(file);
+    const done = startChatUpload(req.user.id);
+    try {
+      const res = await this.cloudinary.uploadAnyFile(file);
+      return {
+        url: res.secure_url,
+        name: file.originalname,
+        mimeType,
+        size: file.size,
+      };
+    } finally {
+      done();
+    }
   }
 
   @Patch('messages/:id')

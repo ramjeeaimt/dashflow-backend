@@ -1,13 +1,47 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, IsNull, Not } from 'typeorm';
+import { Repository, Between, In, IsNull, Not } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
+import { Attendance } from '../attendance/attendance.entity';
 import { Task } from '../projects/entities/task.entity';
 import { normalizeTaskStatus } from '../projects/tasks.service';
 import { Company } from '../companies/company.entity';
 import { GRACE_DAYS, planOf } from '../../common/plans';
 import { NotificationsService } from '../notifications/notifications.service';
+
+/** All daily jobs run on India time, whatever the server's own zone is. */
+const TZ = 'Asia/Kolkata';
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+/** IST calendar day "YYYY-MM-DD", `offset` days from today. */
+export function istDay(offset = 0, from: Date = new Date()): string {
+  return new Date(from.getTime() + IST_OFFSET_MS + offset * 86400000).toISOString().slice(0, 10);
+}
+
+/** First and last instant of an IST day. */
+function istDayStart(day: string): Date {
+  return new Date(`${day}T00:00:00+05:30`);
+}
+function istDayEnd(day: string): Date {
+  return new Date(`${day}T23:59:59.999+05:30`);
+}
+
+/** Current IST hour (0-23). */
+export function istHour(now: Date = new Date()): number {
+  return new Date(now.getTime() + IST_OFFSET_MS).getUTCHours();
+}
+
+/** "YYYY-MM-DD" of a date column (string) or a Date, read on the IST calendar. */
+function dayOf(value: any): string | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value.slice(0, 10);
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? null : istDay(0, d);
+}
+
+/** Hour (IST) after which the "you have not checked out" push goes out. */
+const CHECKOUT_REMINDER_HOUR = 20;
 
 /**
  * Daily HR reminders pushed to company admins:
@@ -19,8 +53,18 @@ import { NotificationsService } from '../notifications/notifications.service';
  * admins of a company.
  */
 @Injectable()
-export class ScheduledRemindersService {
+export class ScheduledRemindersService implements OnModuleInit {
   private readonly logger = new Logger(ScheduledRemindersService.name);
+
+  onModuleInit() {
+    // Without CRON_SECRET every platform cron call is refused in production,
+    // so no daily reminder or task alarm would run on Vercel.
+    if (process.env.NODE_ENV === 'production' && !process.env.CRON_SECRET) {
+      this.logger.warn(
+        'CRON_SECRET is not set: /internal/task-alarms/tick and /internal/daily-reminders/tick will refuse every call.',
+      );
+    }
+  }
 
   constructor(
     @InjectRepository(Employee)
@@ -29,6 +73,8 @@ export class ScheduledRemindersService {
     private readonly taskRepo: Repository<Task>,
     @InjectRepository(Company)
     private readonly companyRepo: Repository<Company>,
+    @InjectRepository(Attendance)
+    private readonly attendanceRepo: Repository<Attendance>,
     private readonly notifications: NotificationsService,
   ) {}
 
@@ -54,34 +100,132 @@ export class ScheduledRemindersService {
       .catch((e) => this.logger.error(`${kind} failed for ${emp.id}: ${e?.message}`));
   }
 
-  private monthsCompleted(hire: Date, today: Date): number {
-    let months =
-      (today.getFullYear() - hire.getFullYear()) * 12 +
-      (today.getMonth() - hire.getMonth());
-    if (today.getDate() < hire.getDate()) months -= 1;
+  /**
+   * Claims today's run of a daily job (IST date) so it runs once even when
+   * the VPS @Cron and the Vercel cron URL both fire, or a cron retries.
+   * Uses cron_run from src/migrations/2026-12-31-cron-runs.sql; before that
+   * migration runs, every call is allowed (the old behaviour).
+   */
+  private async claimDay(job: string): Promise<boolean> {
+    const day = istDay();
+    try {
+      const rows = await this.companyRepo.query(
+        `INSERT INTO cron_run (job, day) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING job`,
+        [job, day],
+      );
+      const claimed = Array.isArray(rows) && rows.length > 0;
+      if (!claimed) this.logger.log(`${job} already ran for ${day}; skipped.`);
+      return claimed;
+    } catch (err) {
+      this.logger.warn(`cron_run guard unavailable (${err?.message}); running ${job} anyway.`);
+      return true;
+    }
+  }
+
+  /** All daily jobs, for the platform cron URL. */
+  async runAllDaily(): Promise<{ hr: boolean; tasks: boolean; subscriptions: boolean; checkout: boolean }> {
+    const hr = await this.runDailyReminders();
+    const tasks = await this.runTaskReminders();
+    const subscriptions = await this.runSubscriptionReminders();
+    const checkout = await this.runCheckoutReminderIfDue();
+    return { hr, tasks, subscriptions, checkout };
+  }
+
+  /**
+   * Called from the every-minute platform tick: sends the evening
+   * check-out reminder once the IST clock passes 20:00. claimDay keeps it to
+   * once a day across hosts.
+   */
+  async runCheckoutReminderIfDue(): Promise<boolean> {
+    if (istHour() < CHECKOUT_REMINDER_HOUR) return false;
+    return this.runCheckoutReminders();
+  }
+
+  /**
+   * 20:00 IST: push "you have not checked out" to everyone who checked in
+   * today and is still open. One send per company.
+   */
+  @Cron('0 20 * * *', { name: 'daily-checkout-reminders', timeZone: TZ })
+  async runCheckoutReminders(): Promise<boolean> {
+    if (!(await this.claimDay('daily-checkout-reminders'))) return false;
+    try {
+      const rows = await this.attendanceRepo
+        .createQueryBuilder('a')
+        .innerJoin('a.employee', 'e')
+        .select('e.userId', 'userId')
+        .addSelect('e.companyId', 'companyId')
+        .where('a.date = :day', { day: istDay() })
+        .andWhere('a.checkInTime IS NOT NULL')
+        .andWhere('a.checkOutTime IS NULL')
+        .andWhere('(e.isDeleted = false OR e.isDeleted IS NULL)')
+        .andWhere('e.userId IS NOT NULL')
+        .andWhere('e.companyId IS NOT NULL')
+        .getRawMany();
+
+      const byCompany = new Map<string, Set<string>>();
+      for (const r of rows) {
+        const userId = r.userId ?? r.userid;
+        const companyId = r.companyId ?? r.companyid;
+        if (!userId || !companyId) continue;
+        if (!byCompany.has(companyId)) byCompany.set(companyId, new Set());
+        byCompany.get(companyId)!.add(String(userId));
+      }
+
+      let people = 0;
+      for (const [companyId, ids] of byCompany) {
+        const recipientIds = [...ids];
+        if (!recipientIds.length) continue;
+        people += recipientIds.length;
+        await this.notifications
+          .send({
+            title: 'You have not checked out',
+            message: 'You checked in today but have not checked out yet. Check out now, or ask HR to correct the time if you already left.',
+            type: 'push',
+            recipientFilter: 'custom',
+            recipientIds,
+            companyId,
+            metadata: { type: 'ATTENDANCE', kind: 'checkout-reminder', date: istDay() },
+          } as any)
+          .catch((e) => this.logger.error(`Check-out reminder failed for company ${companyId}: ${e?.message}`));
+      }
+      this.logger.log(`Check-out reminders: ${people} people in ${byCompany.size} companies.`);
+    } catch (err) {
+      this.logger.error(`runCheckoutReminders failed: ${err?.message}`, err?.stack);
+    }
+    return true;
+  }
+
+  /** Whole months between two "YYYY-MM-DD" days. */
+  private monthsCompleted(hire: string, today: string): number {
+    const [hy, hm, hd] = hire.split('-').map(Number);
+    const [ty, tm, td] = today.split('-').map(Number);
+    let months = (ty - hy) * 12 + (tm - hm);
+    if (td < hd) months -= 1;
     return months;
   }
 
-  // Every day at 09:00 (server time).
-  @Cron(CronExpression.EVERY_DAY_AT_9AM, { name: 'daily-hr-reminders' })
-  async runDailyReminders(): Promise<void> {
+  // Every day at 09:00 India time.
+  @Cron('0 9 * * *', { name: 'daily-hr-reminders', timeZone: TZ })
+  async runDailyReminders(): Promise<boolean> {
+    if (!(await this.claimDay('daily-hr-reminders'))) return false;
     try {
       const employees = await this.employeeRepo.find({
-        where: { isDeleted: false, status: 'active' },
+        // Older rows say 'Active'.
+        where: { isDeleted: false, status: In(['active', 'Active', 'ACTIVE']) },
         relations: ['user'],
       });
 
-      const today = new Date();
-      const tMonth = today.getMonth();
-      const tDate = today.getDate();
+      const today = istDay();
+      const todayMD = today.slice(5);
 
       for (const emp of employees) {
         if (!emp.companyId) continue;
 
         // --- Birthday today ---
-        if (emp.dateOfBirth) {
-          const dob = new Date(emp.dateOfBirth);
-          if (dob.getMonth() === tMonth && dob.getDate() === tDate) {
+        const dob = dayOf(emp.dateOfBirth);
+        if (dob) {
+          if (dob.slice(5) === todayMD) {
             await this.notifications
               .send({
                 title: '🎂 Birthday today',
@@ -97,9 +241,9 @@ export class ScheduledRemindersService {
         }
 
         // --- Monthly work-anniversary completed today ---
-        if (emp.hireDate) {
-          const hire = new Date(emp.hireDate);
-          if (hire.getDate() === tDate) {
+        const hire = dayOf(emp.hireDate);
+        if (hire) {
+          if (hire.slice(8) === today.slice(8)) {
             const months = this.monthsCompleted(hire, today);
             if (months >= 1) {
               const tenure =
@@ -124,9 +268,7 @@ export class ScheduledRemindersService {
 
         // --- Probation ends in 7 days: remind HR to confirm or extend ---
         if (emp.probationEndDate && emp.confirmationStatus !== 'confirmed') {
-          const end = new Date(`${String(emp.probationEndDate).slice(0, 10)}T00:00:00`);
-          const days = Math.round((end.getTime() - new Date(today.getFullYear(), tMonth, tDate).getTime()) / 86400000);
-          if (days === 7) {
+          if (dayOf(emp.probationEndDate) === istDay(7)) {
             await this.notifications
               .send({
                 title: '📝 Probation ending soon',
@@ -144,22 +286,20 @@ export class ScheduledRemindersService {
     } catch (err) {
       this.logger.error(`runDailyReminders failed: ${err?.message}`, err?.stack);
     }
+    return true;
   }
 
   /**
    * Task deadlines: nudge each assignee once the day before a task is due, and
    * once on the first day it is overdue. Done tasks are skipped.
    */
-  @Cron(CronExpression.EVERY_DAY_AT_9AM, { name: 'daily-task-reminders' })
-  async runTaskReminders(): Promise<void> {
+  @Cron('0 9 * * *', { name: 'daily-task-reminders', timeZone: TZ })
+  async runTaskReminders(): Promise<boolean> {
+    if (!(await this.claimDay('daily-task-reminders'))) return false;
     try {
-      const startOf = (offset: number) => {
-        const d = new Date();
-        d.setHours(0, 0, 0, 0);
-        d.setDate(d.getDate() + offset);
-        return d;
-      };
-      const endOf = (offset: number) => new Date(startOf(offset + 1).getTime() - 1);
+      // IST days, not the server's.
+      const startOf = (offset: number) => istDayStart(istDay(offset));
+      const endOf = (offset: number) => istDayEnd(istDay(offset));
 
       const [dueTomorrow, overdueSinceToday] = await Promise.all([
         this.taskRepo.find({
@@ -200,6 +340,7 @@ export class ScheduledRemindersService {
     } catch (err) {
       this.logger.error(`runTaskReminders failed: ${err?.message}`, err?.stack);
     }
+    return true;
   }
 
   /**
@@ -207,21 +348,20 @@ export class ScheduledRemindersService {
    * package or trial ends, the day it ends (grace starts), and the day the
    * workspace turns read-only.
    */
-  @Cron(CronExpression.EVERY_DAY_AT_10AM, { name: 'daily-subscription-reminders' })
-  async runSubscriptionReminders(): Promise<void> {
+  @Cron('0 10 * * *', { name: 'daily-subscription-reminders', timeZone: TZ })
+  async runSubscriptionReminders(): Promise<boolean> {
+    if (!(await this.claimDay('daily-subscription-reminders'))) return false;
     try {
       const companies = await this.companyRepo.find({ where: { isDeleted: false, status: 'active' } });
       const DAY = 86400000;
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const today = istDayStart(istDay());
       let sent = 0;
       for (const c of companies) {
         const plan = planOf(c.plan);
         const raw = plan.id === 'trial' ? c.trialEndsAt : c.subscriptionEndsAt;
         if (!raw) continue;
         const end = new Date(raw);
-        const endDay = new Date(end);
-        endDay.setHours(0, 0, 0, 0);
+        const endDay = istDayStart(istDay(0, end));
         const days = Math.round((endDay.getTime() - today.getTime()) / DAY);
         const what = plan.id === 'trial' ? 'free trial' : `${plan.name} package`;
         let title = '';
@@ -254,5 +394,6 @@ export class ScheduledRemindersService {
     } catch (err) {
       this.logger.error(`runSubscriptionReminders failed: ${err?.message}`, err?.stack);
     }
+    return true;
   }
 }

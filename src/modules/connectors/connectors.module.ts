@@ -9,6 +9,7 @@ import { UserModule } from '../users/user.module';
 import { ProjectsModule } from '../projects/projects.module';
 import { HrModule } from '../hr/hr.module';
 import { AccessControlModule } from '../access-control/access-control.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
@@ -31,6 +32,7 @@ import { Expense } from '../finance/entities/expense.entity';
     ProjectsModule,
     AccessControlModule,
     HrModule,
+    NotificationsModule,
   ],
   controllers: [ConnectorsController, McpController],
   providers: [ConnectorsService],

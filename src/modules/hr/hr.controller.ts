@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -59,6 +60,8 @@ export class HrController {
       employeeId: me?.id || null,
       isHr: this.ctx.isHr(req.user),
       isCeoOrFounder: this.ctx.isCeoOrFounder(req.user),
+      // May approve promotion and salary requests (CEO/Founder, or admin if allowed).
+      canApprovePromotions: await this.people.mayDecidePromotions(req.user, this.ctx.companyId(req.user)),
       isManager: reports.length > 0,
       directReports: reports.length,
     };
@@ -105,7 +108,7 @@ export class HrController {
       case 'overtime': return this.team.decideOvertime(r.user, id, d);
       case 'claim': return this.pay.decideClaim(r.user, id, d);
       case 'loan': return this.pay.decideLoan(r.user, id, d);
-      default: return { error: 'Unknown approval type' };
+      default: throw new BadRequestException('Unknown approval type');
     }
   }
 
@@ -116,6 +119,7 @@ export class HrController {
   @Get('overtime/me') myOt(@Request() r: any) { return this.team.myOvertime(r.user); }
   @Get('overtime') otList(@Request() r: any, @Query('month') m?: string, @Query('year') y?: string) { return this.team.overtimeList(r.user, int(m), int(y)); }
   @Post('overtime') ot(@Request() r: any, @Body(Valid) d: D.OvertimeDto) { return this.team.requestOvertime(r.user, d); }
+  @Delete('overtime/:id') withdrawOt(@Request() r: any, @Param('id', Id) id: string) { return this.team.withdrawOvertime(r.user, id); }
 
   @Get('shifts') shifts(@Request() r: any) { return this.team.listShifts(r.user); }
   @Post('shifts') createShift(@Request() r: any, @Body(Valid) d: D.ShiftDto) { return this.team.saveShift(r.user, d); }
@@ -255,7 +259,7 @@ export class HrController {
   }
 
   @Post('promotions')
-  submitPromotion(@Request() r: any, @Body() body: { employeeId: string; revisedSalary?: string; newDesignationId?: string; effectiveDate?: string }) {
+  submitPromotion(@Request() r: any, @Body(Valid) body: D.PromotionRequestDto) {
     return this.people.submitPromotionRequest(r.user, body);
   }
 

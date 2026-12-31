@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, LessThan, Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import type { Express } from 'express';
 import { Project } from '../projects/entities/project.entity';
 import { Employee } from '../employees/employee.entity';
@@ -16,9 +16,12 @@ import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ChatAttachment, ProjectMessage } from './project-message.entity';
+import { checkChatFile, ourChatFile, startChatUpload } from './chat-files';
 
 const MAX_TEXT = 4000;
 const MAX_ATTACHMENTS = 10;
+/** How long the "managers who wrote here" list is kept before it is looked up again. */
+const MANAGERS_CACHE_MS = 10 * 60_000;
 
 /**
  * Team chat per project. A project's team is its `assignedPeople` (employee
@@ -70,36 +73,56 @@ export class ProjectChatService {
 
   /** Team members with name, role and user id. */
   private async teamPeople(project: Project): Promise<any[]> {
-    const ids = this.team(project).filter((id) => /^[0-9a-f-]{36}$/i.test(id));
-    if (!ids.length) return [];
-    const rows = await this.employees.find({
-      where: { id: In(ids), companyId: project.companyId },
-      relations: ['user', 'designation'],
-    });
-    return rows.filter((e) => !hasLeft(e) && e.user?.isActive !== false).map((e) => ({
-      id: e.id,
-      userId: e.userId,
-      name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() || 'Employee' : 'Employee',
-      email: e.user?.email || null,
-      avatar: (e as any).avatar || null,
-      designation: (e as any).designation?.name || null,
-    }));
+    return (await this.teamPeopleMany([project])).get(project.id) || [];
+  }
+
+  /** Team members of several projects with one employee query. */
+  private async teamPeopleMany(projects: Project[]): Promise<Map<string, any[]>> {
+    const out = new Map<string, any[]>();
+    const ids = [...new Set(projects.flatMap((p) => this.team(p)).filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
+    const companyId = projects[0]?.companyId;
+    const rows = ids.length && companyId
+      ? await this.employees.find({
+        where: { id: In(ids), companyId },
+        relations: ['user', 'designation'],
+      })
+      : [];
+    const people = new Map(
+      rows.filter((e) => !hasLeft(e) && e.user?.isActive !== false).map((e) => [e.id, {
+        id: e.id,
+        userId: e.userId,
+        name: e.user ? `${e.user.firstName || ''} ${e.user.lastName || ''}`.trim() || 'Employee' : 'Employee',
+        email: e.user?.email || null,
+        avatar: (e as any).avatar || null,
+        designation: (e as any).designation?.name || null,
+      }]),
+    );
+    for (const p of projects) {
+      out.set(p.id, this.team(p).map((id) => people.get(id)).filter(Boolean));
+    }
+    return out;
   }
 
   /** Projects this person is on (managers: every company project), newest chat first. */
   async myProjects(actor: TaskActor): Promise<any[]> {
     const all = await this.projects.find({ where: { companyId: actor.companyId } });
     const mine = all.filter((p) => isActiveProject(p) && this.isMember(p, actor));
-    const out: any[] = [];
-    for (const p of mine) {
-      const [last, team] = await Promise.all([
-        this.messages.findOne({
-          where: { projectId: p.id },
-          order: { createdAt: 'DESC' },
-        }),
-        this.teamPeople(p),
-      ]);
-      out.push({
+    if (!mine.length) return [];
+    // Latest message of every project in one query, and every team in one more.
+    const lastRows: ProjectMessage[] = await this.messages
+      .createQueryBuilder('m')
+      .distinctOn(['m.projectId'])
+      .where('m.projectId IN (:...ids)', { ids: mine.map((p) => p.id) })
+      .orderBy('m.projectId')
+      .addOrderBy('m.createdAt', 'DESC')
+      .addOrderBy('m.id', 'DESC')
+      .getMany();
+    const lastBy = new Map(lastRows.map((m) => [m.projectId, m]));
+    const teams = await this.teamPeopleMany(mine);
+    const out: any[] = mine.map((p) => {
+      const last = lastBy.get(p.id);
+      const team = teams.get(p.id) || [];
+      return {
         id: p.id,
         projectName: p.projectName,
         description: p.description,
@@ -111,8 +134,8 @@ export class ProjectChatService {
         team,
         teamSize: team.length,
         lastMessage: last ? this.view(last) : null,
-      });
-    }
+      };
+    });
     return out.sort((a, b) => {
       const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
       const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
@@ -135,16 +158,32 @@ export class ProjectChatService {
     };
   }
 
-  /** Newest first, `limit` at a time; pass `before` (ISO time) for older pages. */
-  async list(projectId: string, actor: TaskActor, before?: string, limit = 40) {
+  /**
+   * Newest first, `limit` at a time. For older pages pass `beforeId` (the
+   * oldest message shown); `before` (ISO time) still works for older apps.
+   * Paging on (time, id) means messages with the same time are never skipped.
+   */
+  async list(projectId: string, actor: TaskActor, before?: string, limit = 40, beforeId?: string) {
     await this.loadProject(projectId, actor);
     const take = Math.min(Math.max(Number(limit) || 40, 1), 100);
-    const where: any = { projectId };
-    if (before) {
+    const qb = this.messages
+      .createQueryBuilder('m')
+      .where('m.projectId = :projectId', { projectId })
+      .orderBy('m.createdAt', 'DESC')
+      .addOrderBy('m.id', 'DESC')
+      .take(take);
+    const anchor = beforeId && /^[0-9a-f-]{36}$/i.test(beforeId)
+      ? await this.messages.findOne({ where: { id: beforeId, projectId } })
+      : null;
+    if (anchor) {
+      qb.andWhere('(m.createdAt < :at OR (m.createdAt = :at AND m.id < :aid))', {
+        at: anchor.createdAt, aid: anchor.id,
+      });
+    } else if (before) {
       const d = new Date(before);
-      if (!Number.isNaN(d.getTime())) where.createdAt = LessThan(d);
+      if (!Number.isNaN(d.getTime())) qb.andWhere('m.createdAt < :at', { at: d });
     }
-    const rows = await this.messages.find({ where, order: { createdAt: 'DESC' }, take });
+    const rows = await qb.getMany();
     return rows.map((m) => this.view(m));
   }
 
@@ -193,10 +232,19 @@ export class ProjectChatService {
     return view;
   }
 
-  /** Uploads one file to Cloudinary and returns it ready to attach. */
-  async upload(file: Express.Multer.File) {
-    if (!file) throw new BadRequestException('No file provided');
-    const mime = file.mimetype || 'application/octet-stream';
+  /**
+   * Uploads one file to Cloudinary and returns it ready to attach. Only for
+   * people on a project: the given `projectId`'s team, or (older apps that
+   * send no project) anyone on at least one active project, or a manager.
+   */
+  async upload(file: Express.Multer.File, actor: TaskActor, projectId?: string) {
+    if (projectId && /^[0-9a-f-]{36}$/i.test(projectId)) {
+      await this.loadProject(projectId, actor);
+    } else if (!actor.privileged) {
+      const ids = await this.tasks.projectIdsForEmployee(actor.employeeId, actor.companyId);
+      if (!ids.length) throw new ForbiddenException('Only a project\'s team can share files in its chat.');
+    }
+    const mime = checkChatFile(file);
     const kind = mime.startsWith('image/')
       ? 'image'
       : mime.startsWith('video/')
@@ -204,32 +252,42 @@ export class ProjectChatService {
         : mime.startsWith('audio/')
           ? 'audio'
           : 'file';
-    const result: any = await this.cloudinary.uploadAnyFile(file).catch((e) => {
-      throw new BadRequestException(`Upload failed: ${e?.message || 'unknown error'}`);
-    });
-    return {
-      url: result.secure_url,
-      publicId: result.public_id,
-      kind,
-      name: file.originalname || 'file',
-      mime,
-      size: file.size ?? null,
-    } as ChatAttachment;
+    const done = startChatUpload(actor.userId);
+    try {
+      const result: any = await this.cloudinary.uploadAnyFile(file).catch((e) => {
+        throw new BadRequestException(`Upload failed: ${e?.message || 'unknown error'}`);
+      });
+      return {
+        url: result.secure_url,
+        publicId: result.public_id,
+        kind,
+        name: file.originalname || 'file',
+        mime,
+        size: file.size ?? null,
+      } as ChatAttachment;
+    } finally {
+      done();
+    }
   }
 
+  /** Only files stored on our Cloudinary account; kind and type come from the stored link. */
   private cleanAttachments(raw: any): ChatAttachment[] {
     if (!Array.isArray(raw)) return [];
-    return raw
-      .filter((a) => a && typeof a.url === 'string' && /^https:\/\//.test(a.url))
-      .slice(0, MAX_ATTACHMENTS)
-      .map((a) => ({
-        url: a.url,
-        kind: ['image', 'video', 'audio', 'file'].includes(a.kind) ? a.kind : 'file',
+    const out: ChatAttachment[] = [];
+    for (const a of raw) {
+      if (out.length >= MAX_ATTACHMENTS) break;
+      const file = ourChatFile(a?.url);
+      if (!file) continue;
+      out.push({
+        url: file.url,
+        kind: file.kind,
         name: String(a.name || 'file').slice(0, 200),
-        mime: a.mime ? String(a.mime).slice(0, 120) : null,
+        mime: file.mime,
         size: Number.isFinite(Number(a.size)) ? Number(a.size) : null,
-        publicId: a.publicId ? String(a.publicId) : null,
-      }));
+        publicId: a.publicId ? String(a.publicId).slice(0, 300) : null,
+      });
+    }
+    return out;
   }
 
   private view(m: ProjectMessage) {
@@ -246,27 +304,43 @@ export class ProjectChatService {
     };
   }
 
-  /** Managers who are not on the team but have written here, so they see the replies. */
-  private async managersInChat(project: Project, known: Set<string>): Promise<string[]> {
+  /** projectId -> managers found, every sender checked, and when. */
+  private readonly managersCache = new Map<string, { ids: string[]; senders: Set<string>; at: number }>();
+
+  /**
+   * Managers who are not on the team but have written here, so they see the
+   * replies. Kept for 10 minutes per project; a new sender refreshes it.
+   */
+  private async managersInChat(project: Project, known: Set<string>, sender?: string): Promise<string[]> {
+    const cached = this.managersCache.get(project.id);
+    if (cached && Date.now() - cached.at < MANAGERS_CACHE_MS && (!sender || cached.senders.has(sender))) {
+      return cached.ids.filter((id) => !known.has(id));
+    }
     const rows = await this.messages
       .createQueryBuilder('m')
       .select('DISTINCT m.senderUserId', 'userId')
       .where('m.projectId = :id', { id: project.id })
       .getRawMany();
-    const ids = rows.map((r) => r.userId).filter((id) => id && !known.has(id));
-    if (!ids.length) return [];
-    const users = await this.users.find({
-      where: { id: In(ids), isActive: true },
-      relations: ['company', 'companies', 'roles', 'roles.permissions', 'permissions'],
-    });
-    const out: string[] = [];
+    const senders = new Set<string>(rows.map((r) => r.userId).filter(Boolean));
+    const ids = [...senders];
+    const users = ids.length
+      ? await this.users.find({
+        where: { id: In(ids), isActive: true },
+        relations: ['company', 'companies', 'roles', 'roles.permissions', 'permissions'],
+      })
+      : [];
+    const managers: string[] = [];
     for (const user of users) {
       const company = [user.company, ...(user.companies || [])].find((c) => c?.id === project.companyId);
       if (!company) continue;
       user.company = company;
-      if (this.isMember(project, await this.actor(user))) out.push(user.id);
+      const actor = await this.actor(user).catch(() => null);
+      // Team members are added from the team list; here only those with company-wide access.
+      if (actor?.privileged && actor.companyId === project.companyId) managers.push(user.id);
     }
-    return out;
+    if (this.managersCache.size > 2000) this.managersCache.clear();
+    this.managersCache.set(project.id, { ids: managers, senders, at: Date.now() });
+    return managers.filter((id) => !known.has(id));
   }
 
   /** Live update to everyone on the team, and a push to the others. */
@@ -274,7 +348,7 @@ export class ProjectChatService {
     const team = await this.teamPeople(project);
     const userIds = new Set<string>(team.map((t) => t.userId).filter(Boolean));
     userIds.add(actor.userId);
-    for (const userId of await this.managersInChat(project, userIds)) userIds.add(userId);
+    for (const userId of await this.managersInChat(project, userIds, actor.userId)) userIds.add(userId);
     for (const userId of userIds) {
       this.gateway.sendToUser(userId, 'chat_message', { ...message, projectName: project.projectName });
     }

@@ -96,6 +96,16 @@ export class Company {
   @Column({ type: 'int', default: 240 })
   checkInCutoffMinutes: number; // minutes after openingTime after which check-in is blocked
 
+  // Office geofence. All three empty = no office location set, so check-in is not geofenced.
+  @Column({ type: 'double precision', nullable: true })
+  officeLatitude: number | null;
+
+  @Column({ type: 'double precision', nullable: true })
+  officeLongitude: number | null;
+
+  @Column({ type: 'int', nullable: true })
+  officeRadiusMeters: number | null; // metres; empty = 350
+
   @Column({ type: 'int', default: 4 })
   halfDayMinHours: number; // hours worked that constitutes a half-day
 

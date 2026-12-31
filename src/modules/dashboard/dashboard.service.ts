@@ -11,6 +11,14 @@ import { AuditLogService } from '../audit-logs/audit-log.service';
 import { FinanceService } from '../finance/finance.service';
 import { Between, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
 import { normalizeTaskStatus } from '../projects/tasks.service';
+import { Employee } from '../employees/employee.entity';
+
+/** "YYYY-MM-DD" in India time, `daysAgo` days back (the metrics use IST too). */
+const istDay = (daysAgo = 0) =>
+  new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+/** End of an IST day ("YYYY-MM-DD") as a real instant. */
+const istEndOfDay = (day: string) => new Date(`${day}T23:59:59.999+05:30`);
 
 /** Done on the web board ("done") or from the mobile app ("COMPLETED"). */
 const isTaskDone = (t: any) => normalizeTaskStatus(t?.status) === 'done';
@@ -93,36 +101,75 @@ export class DashboardService {
     };
   }
 
-  async getChartData(companyId: string) {
-    const last7Days = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      d.setHours(0, 0, 0, 0);
-      return d;
-    }).reverse();
+  /**
+   * The company's tasks with only the columns the dashboard needs (no
+   * relations). `take` limits it to the newest ones.
+   */
+  private companyTasks(
+    companyId: string,
+    take?: number,
+    userScope?: { employeeId: string | null; userId: string },
+    dueFrom?: Date,
+  ) {
+    const qb = this.tasks
+      .createQueryBuilder('task')
+      .leftJoin('task.project', 'project')
+      .select([
+        'task.id',
+        'task.title',
+        'task.description',
+        'task.status',
+        'task.deadline',
+        'task.assigneeId',
+        'task.assigneeIds',
+        'task.createdById',
+        'task.createdAt',
+        'task.updatedAt',
+        'task.completedAt',
+      ])
+      .where('(task.companyId = :companyId OR project.companyId = :companyId)', { companyId });
+    if (dueFrom) {
+      qb.andWhere('task.deadline >= :dueFrom', { dueFrom }).orderBy('task.deadline', 'ASC');
+    } else {
+      qb.orderBy('task.createdAt', 'DESC');
+    }
+    if (userScope) {
+      const mine: string[] = ['task.createdById = :me'];
+      if (userScope.employeeId) {
+        mine.push('task.assigneeId = :emp', `task.assigneeIds LIKE :empLike`);
+      }
+      qb.andWhere(`(${mine.join(' OR ')})`, {
+        me: userScope.userId,
+        emp: userScope.employeeId,
+        empLike: `%${userScope.employeeId}%`,
+      });
+    }
+    if (take) qb.take(take);
+    return qb.getMany();
+  }
 
-    const rangeStart = last7Days[0].toISOString().split('T')[0];
-    const rangeEnd = last7Days[last7Days.length - 1].toISOString().split('T')[0];
+  async getChartData(companyId: string) {
+    if (!companyId) throw new BadRequestException('Select a workspace.');
+    // The last 7 days in India time, oldest first.
+    const days = Array.from({ length: 7 }, (_, i) => istDay(6 - i));
+    const weekday = (day: string) =>
+      new Date(`${day}T12:00:00+05:30`).toLocaleDateString('en-US', { weekday: 'short', timeZone: 'Asia/Kolkata' });
 
     // One grouped COUNT query for the whole week instead of 7 full-join loads
     const [tasks, presentByDate] = await Promise.all([
-      this.projectsService.findAllTasksByCompany(companyId),
-      this.attendanceService.countByDate(companyId, rangeStart, rangeEnd),
+      this.companyTasks(companyId),
+      this.attendanceService.countByDate(companyId, days[0], days[days.length - 1]),
     ]);
 
-    const attendanceData = last7Days.map((date) => {
-      const dateStr = date.toISOString().split('T')[0];
-      return {
-        date: date.toLocaleDateString('en-US', { weekday: 'short' }),
-        present: presentByDate[dateStr] || 0,
-      };
-    });
+    const attendanceData = days.map((day) => ({
+      date: weekday(day),
+      present: presentByDate[day] || 0,
+    }));
 
     // Share of tasks that existed by the end of each day which were done by then.
     const doneAt = (t: any) => (isTaskDone(t) ? new Date(t.completedAt || t.updatedAt) : null);
-    const productivityData = last7Days.map((date) => {
-      const endOfDay = new Date(date);
-      endOfDay.setHours(23, 59, 59, 999);
+    const productivityData = days.map((day) => {
+      const endOfDay = istEndOfDay(day);
       const existing = tasks.filter((t: any) => new Date(t.createdAt) <= endOfDay);
       const done = existing.filter((t: any) => {
         const at = doneAt(t);
@@ -130,7 +177,7 @@ export class DashboardService {
       }).length;
 
       return {
-        date: date.toLocaleDateString('en-US', { weekday: 'short' }),
+        date: weekday(day),
         value: existing.length ? Math.round((done / existing.length) * 100) : 0,
       };
     });
@@ -147,15 +194,26 @@ export class DashboardService {
     userId?: string,
     limit?: { employeeIds: string[]; userId: string } | null,
   ) {
+    if (!companyId) throw new BadRequestException('Select a workspace.');
     const leaveScope = limit ? { companyId, employeeIds: limit.employeeIds } : { companyId };
-    // 1. Fetch live records from DB for company-specific activities.
-    // Leaves and audit logs are scoped to the company IN SQL — previously every
-    // company's rows were loaded and filtered in JS (and the audit filter never
-    // matched because user.company wasn't loaded).
-    const [employees, companyLeaves, tasks, auditLogs] = await Promise.all([
-      this.employeeService.findAll({ companyId }),
-      this.leavesService.findAll(leaveScope),
-      this.projectsService.findAllTasksByCompany(companyId),
+    // Someone limited to their own records (or asking for their own view)
+    // sees only their own tasks and audit lines, and no new-hire list.
+    const ownerId = limit?.userId || userId || null;
+    const me = ownerId ? await this.employeeService.findByUserId(ownerId).catch(() => null) : null;
+    const taskScope = ownerId ? { employeeId: me?.id || null, userId: ownerId } : undefined;
+    // 1. The newest rows per source only: the feed shows 10.
+    const [employees, companyLeaves, tasks, upcomingTasks, auditLogs] = await Promise.all([
+      ownerId
+        ? Promise.resolve([] as Employee[])
+        : this.tasks.manager.find(Employee, {
+            where: { companyId },
+            relations: ['user'],
+            order: { createdAt: 'DESC' },
+            take: 10,
+          }),
+      this.leavesService.findAll(leaveScope).then((rows) => rows.slice(0, 10)),
+      this.companyTasks(companyId, 10, taskScope),
+      this.upcomingDeadlines(companyId, taskScope),
       this.auditLogService.findRecentForCompany(companyId, 50),
     ]);
 
@@ -192,7 +250,7 @@ export class DashboardService {
 
     // Map Audit Logs (already company-scoped in SQL)
     const auditActivities = auditLogs
-      .filter(log => !limit || log.user?.id === limit.userId || !/leave|attendance/i.test(log.action))
+      .filter(log => !ownerId || log.user?.id === ownerId)
       .map(log => ({
         id: `audit-${log.id}`,
         type: log.action.toLowerCase().includes('task') ? 'task' : 
@@ -224,12 +282,7 @@ export class DashboardService {
         ? []
         : await this.leavesService.findAll({ status: 'PENDING', ...leaveScope });
 
-    const upcomingEvents = tasks
-      .filter((t: any) => {
-          const isRelevant = userId ? (t.assigneeId === userId) : true;
-          return isRelevant && t.status !== 'completed' && t.deadline;
-      })
-      .slice(0, 5)
+    const upcomingEvents = upcomingTasks
       .map(t => ({
         id: t.id,
         title: t.title,
@@ -267,6 +320,13 @@ export class DashboardService {
       })),
       upcomingEvents,
     };
+  }
+
+  /** Open tasks with a deadline from today on, soonest first (only the person's own when scoped). */
+  private async upcomingDeadlines(companyId: string, userScope?: { employeeId: string | null; userId: string }) {
+    const today = new Date(`${istDay(0)}T00:00:00+05:30`);
+    const rows = await this.companyTasks(companyId, 50, userScope, today);
+    return rows.filter((t: any) => !isTaskDone(t)).slice(0, 5);
   }
 
   async getFinancials(companyId: string) {

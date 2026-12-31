@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Between, In, IsNull, Repository } from 'typeorm';
 import { Employee } from '../employees/employee.entity';
@@ -54,8 +54,8 @@ export interface PayrollMonthContext {
   overtimeHours: Map<string, number>;
   loans: Map<string, EmployeeLoan[]>;
   claims: Map<string, Expense[]>;
-  /** TDS already deducted this financial year (before this month) and months paid. */
-  tdsSoFar: Map<string, { tds: number; months: number }>;
+  /** This financial year before this month: TDS deducted, payslips, gross earned and employee PF. */
+  tdsSoFar: Map<string, { tds: number; months: number; gross?: number; pf?: number }>;
 }
 
 export interface PayrollExtras {
@@ -127,10 +127,17 @@ export class PayrollExtrasService {
     };
     const otHours = new Map<string, number>();
     for (const o of ot) otHours.set(o.employeeId, (otHours.get(o.employeeId) || 0) + Number(o.hours || 0));
-    const tdsSoFar = new Map<string, { tds: number; months: number }>();
+    const tdsSoFar = new Map<string, { tds: number; months: number; gross: number; pf: number }>();
     for (const p of fyPayrolls) {
-      const cur = tdsSoFar.get(p.employeeId) || { tds: 0, months: 0 };
-      tdsSoFar.set(p.employeeId, { tds: cur.tds + (Number(p.tds) || 0), months: cur.months + 1 });
+      const cur = tdsSoFar.get(p.employeeId) || { tds: 0, months: 0, gross: 0, pf: 0 };
+      const gross = Math.max(0, (Number(p.basicSalary) || 0) - (Number(p.leaveDeduction) || 0) - (Number(p.halfDeduction) || 0)
+        + (Number(p.allowances) || 0) + (Number(p.overtime) || 0));
+      tdsSoFar.set(p.employeeId, {
+        tds: cur.tds + (Number(p.tds) || 0),
+        months: cur.months + 1,
+        gross: cur.gross + gross,
+        pf: cur.pf + (Number(p.pfEmployee) || 0),
+      });
     }
     return {
       month, year, settings,
@@ -146,9 +153,15 @@ export class PayrollExtrasService {
   /**
    * Statutory deductions, loan instalments and claim reimbursements for one
    * payslip. `earnedRatio` is the share of gross actually earned after
-   * leave / half-day deductions (1 = full month).
+   * leave / half-day deductions (1 = full month). `allowance` and `overtime`
+   * are paid on top of the salary: ESI, PT and TDS count them too (PF is on
+   * basic only).
    */
-  computeExtras(mc: PayrollMonthContext, emp: Employee, input: { gross: number; earnedRatio: number }): PayrollExtras {
+  computeExtras(
+    mc: PayrollMonthContext,
+    emp: Employee,
+    input: { gross: number; earnedRatio: number; allowance?: number; overtime?: number; fullYear?: boolean },
+  ): PayrollExtras {
     const out: PayrollExtras = {
       pfEmployee: 0, pfEmployer: 0, esiEmployee: 0, esiEmployer: 0, professionalTax: 0, tds: 0,
       loanRecovery: 0, reimbursement: 0, totalDeductions: 0, loanItems: [], claimIds: [], statutory: null,
@@ -159,17 +172,21 @@ export class PayrollExtrasService {
       const base = { monthlyGross: input.gross, basicPercent: structure.basicPercent, hraPercent: structure.hraPercent, conveyance: structure.conveyance };
       const full = splitEarnings(base, 1);
       const earned = splitEarnings(base, input.earnedRatio);
+      const allowance = Math.max(0, Number(input.allowance) || 0);
+      const overtime = Math.max(0, Number(input.overtime) || 0);
+      // Everything paid this month (salary earned + allowance + overtime)
+      const earnedAll = earned.gross + allowance + overtime;
       if (structure.pfEnabled) {
         const wage = structure.pfCapped ? Math.min(earned.basic, s.pfWageCeiling) : earned.basic;
         out.pfEmployee = r0((wage * s.pfEmployeeRate) / 100);
         out.pfEmployer = r0((wage * s.pfEmployerRate) / 100);
       }
-      if (structure.esiEnabled && full.gross <= s.esiGrossCeiling && earned.gross > 0) {
-        out.esiEmployee = Math.ceil((earned.gross * s.esiEmployeeRate) / 100);
-        out.esiEmployer = Math.ceil((earned.gross * s.esiEmployerRate) / 100);
+      if (structure.esiEnabled && full.gross <= s.esiGrossCeiling && earnedAll > 0) {
+        out.esiEmployee = Math.ceil((earnedAll * s.esiEmployeeRate) / 100);
+        out.esiEmployer = Math.ceil((earnedAll * s.esiEmployerRate) / 100);
       }
       if (structure.ptEnabled) {
-        out.professionalTax = professionalTax(structure.ptState || s.defaultPtState, earned.gross, mc.month);
+        out.professionalTax = professionalTax(structure.ptState || s.defaultPtState, earnedAll, mc.month);
       }
       let tax: any = null;
       if (structure.tdsEnabled) {
@@ -178,17 +195,27 @@ export class PayrollExtrasService {
         const totals = decl
           ? declarationTotals(decl.items, decl.rentPaidMonthly, decl.metroCity, decl.status === 'verified')
           : undefined;
-        tax = annualTax(regime, full.gross * 12, {
-          annualBasic: full.basic * 12,
-          annualHra: full.hra * 12,
-          annualPf: out.pfEmployee * 12,
+        // Projected income for the year = what was already paid this
+        // financial year + this month's pay + the usual monthly pay for the
+        // months after it. Someone who joined mid-year (or got a raise) is
+        // not taxed on months they were never paid at this rate.
+        const sofar = mc.tdsSoFar.get(emp.id) || { tds: 0, months: 0, gross: 0, pf: 0 };
+        const fyIndex = fyMonths(fyOf(mc.month, mc.year)).findIndex((m) => m.month === mc.month && m.year === mc.year);
+        // A preview (fullYear) shows the usual month of a full year at this pay
+        const monthsLeft = input.fullYear ? 12 : Math.max(1, 12 - fyIndex);
+        const monthlyUsual = full.gross + allowance;
+        const projected = input.fullYear
+          ? monthlyUsual * 12
+          : (sofar.gross || 0) + earnedAll + monthlyUsual * (monthsLeft - 1);
+        const share = full.gross > 0 ? projected / (full.gross * 12) : 0; // basic and HRA scale with it
+        tax = annualTax(regime, projected, {
+          annualBasic: full.basic * 12 * share,
+          annualHra: full.hra * 12 * share,
+          annualPf: (input.fullYear ? 0 : sofar.pf || 0) + out.pfEmployee * monthsLeft,
           decl: totals,
         });
         // Spread what is still owed over the months left in the financial year
-        const sofar = mc.tdsSoFar.get(emp.id) || { tds: 0, months: 0 };
-        const fyIndex = fyMonths(fyOf(mc.month, mc.year)).findIndex((m) => m.month === mc.month && m.year === mc.year);
-        const monthsLeft = Math.max(1, 12 - fyIndex);
-        out.tds = Math.max(0, r0((tax.annualTax - sofar.tds) / monthsLeft));
+        out.tds = Math.max(0, r0((tax.annualTax - (input.fullYear ? 0 : sofar.tds)) / monthsLeft));
       }
       out.statutory = {
         structure: { basicPercent: structure.basicPercent, hraPercent: structure.hraPercent, ptState: structure.ptState || s.defaultPtState },
@@ -283,7 +310,7 @@ export class PayrollExtrasService {
       structures: new Map([[emp.id, structure]]), declarations: new Map(), overtimeHours: new Map(),
       loans: new Map(), claims: new Map(), tdsSoFar: new Map(),
     };
-    const x = this.computeExtras(mc, emp, { gross: Number(structure.monthlyGross) || 0, earnedRatio: 1 });
+    const x = this.computeExtras(mc, emp, { gross: Number(structure.monthlyGross) || 0, earnedRatio: 1, fullYear: true });
     const earnings = splitEarnings(structure as any, 1);
     const net = earnings.gross - x.totalDeductions;
     return {
@@ -326,6 +353,14 @@ export class PayrollExtrasService {
         before: { salary: before }, after: { salary: dto.monthlyGross },
         note: note || 'Salary structure updated', createdByName: this.ctx.actorName(user),
       });
+    }
+    // Tell the employee (no amounts in the push; they see them on their profile)
+    if (emp.userId && emp.userId !== user?.id) {
+      await this.ctx.notifyEmployee(emp, before !== dto.monthlyGross ? 'Salary revised' : 'Salary structure updated',
+        before !== dto.monthlyGross
+          ? `HR revised your salary from ${row.effectiveFrom || todayIst()}. Open My HR to see the details.`
+          : 'HR updated your salary structure. Open My HR to see the details.',
+        { type: 'SALARY_STRUCTURE' }, 'push');
     }
     return row;
   }
@@ -393,6 +428,8 @@ export class PayrollExtrasService {
       .andWhere('(p.year * 100 + p.month) BETWEEN :from AND :to', {
         from: months[0].year * 100 + months[0].month, to: months[11].year * 100 + months[11].month,
       })
+      // The employee's own statement shows only final payslips (sent or paid)
+      .andWhere(employeeId === 'me' ? "p.status IN ('sent', 'paid')" : '1=1')
       .orderBy('p.year').addOrderBy('p.month')
       .getMany();
     const lines = rows.map((p) => {
@@ -422,8 +459,11 @@ export class PayrollExtrasService {
 
   // ── Bank transfer file & statutory register ─────────────────────────────
 
+  /** Bank file and statutory register carry account numbers, PAN and UAN: payroll rights only. */
   private async monthPayrolls(user: any, month: number, year: number) {
-    this.ctx.assertHr(user);
+    if (!this.ctx.canForAll(user, 'update', 'payroll')) {
+      throw new ForbiddenException('Only people who run payroll can download this');
+    }
     if (!month || !year) throw new BadRequestException('Choose a month and year');
     const companyId = this.ctx.companyId(user);
     return this.payrolls.find({
@@ -435,7 +475,15 @@ export class PayrollExtrasService {
 
   async bankFile(user: any, month: number, year: number) {
     const rows = await this.monthPayrolls(user, month, year);
-    const payable = rows.filter((p) => p.status !== 'hold');
+    // Only reviewed payslips are paid: sent to the employee, and (when the
+    // company turns bankFileIncludeApprovedDrafts on) drafts approved by
+    // finance. Other drafts, holds and already-paid payslips stay out.
+    const withDrafts = !!(await this.ctx.settings(this.ctx.companyId(user))).bankFileIncludeApprovedDrafts;
+    const payable = rows.filter(
+      (p) =>
+        p.status === 'sent' ||
+        (withDrafts && p.status === 'draft' && (p.financeStatus || '').toLowerCase() === 'approved'),
+    );
     const ids = payable.map((p) => p.employeeId);
     const bank = ids.length ? await this.details.find({ where: { employeeId: In(ids) } }) : [];
     const byEmp = new Map(bank.map((b) => [b.employeeId, b]));
@@ -454,7 +502,13 @@ export class PayrollExtrasService {
       total += amount;
       lines.push([p.employee?.employeeCode, name, b.bankAccountHolder || name, b.bankAccountNumber, b.bankIfsc, b.bankName, amount, `SALARY ${ym(month, year)}`]);
     }
-    return { csv: toCsv(lines), count: lines.length - 1, total, missing, skippedOnHold: rows.length - payable.length };
+    const onHold = rows.filter((p) => p.status === 'hold').length;
+    return {
+      csv: toCsv(lines), count: lines.length - 1, total, missing,
+      skippedOnHold: onHold,
+      // Drafts not yet approved, and payslips already paid
+      skippedNotFinal: rows.length - payable.length - onHold,
+    };
   }
 
   async statutoryRegister(user: any, month: number, year: number) {
@@ -516,11 +570,17 @@ export class PayrollExtrasService {
     const emp = await this.ctx.employee(user, dto.employeeId);
     if (dto.monthlyInstallment > dto.amount) throw new BadRequestException('The monthly instalment cannot be more than the amount');
     const now = todayIst();
-    return this.loans.save(this.loans.create({
+    const loan = await this.loans.save(this.loans.create({
       ...dto, companyId: emp.companyId, employeeId: emp.id, status: 'active', recovered: 0,
       startMonth: dto.startMonth || now.slice(0, 7),
       reviewedById: user.id, reviewedByName: this.ctx.actorName(user), reviewedAt: new Date(),
     }));
+    if (emp.userId !== user?.id) {
+      await this.ctx.notifyEmployee(emp, `${loan.type === 'advance' ? 'Salary advance' : 'Loan'} added`,
+        `HR added a ${loan.type === 'advance' ? 'salary advance' : 'loan'} of ₹${Number(loan.amount).toLocaleString('en-IN')}. ₹${Number(loan.monthlyInstallment).toLocaleString('en-IN')} will be recovered from salary each month from ${loan.startMonth}.`,
+        { type: 'LOAN', id: loan.id }, 'push');
+    }
+    return loan;
   }
 
   async myLoans(user: any) {
@@ -583,7 +643,12 @@ export class PayrollExtrasService {
     if (loan.status !== 'active') throw new BadRequestException('Only an active loan can be closed');
     loan.status = 'closed';
     loan.reviewNote = [loan.reviewNote, `Closed early by ${this.ctx.actorName(user)}`].filter(Boolean).join(' | ');
-    return this.loanView(await this.loans.save(loan));
+    const saved = await this.loans.save(loan);
+    if (loan.employee?.userId && loan.employee.userId !== user?.id) {
+      await this.ctx.notifyEmployee(loan.employee, `${loan.type === 'advance' ? 'Salary advance' : 'Loan'} closed`,
+        'HR closed it early. No more instalments will be taken from your salary.', { type: 'LOAN', id: loan.id }, 'push');
+    }
+    return this.loanView(saved);
   }
 
   // ── Expense claims ──────────────────────────────────────────────────────

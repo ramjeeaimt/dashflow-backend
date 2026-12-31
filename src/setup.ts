@@ -23,7 +23,14 @@ const STATIC_ALLOWED_ORIGINS = [
 export function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true; // same-origin / curl / server-to-server
   if (STATIC_ALLOWED_ORIGINS.includes(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return true;
+  // Vercel preview copies of our own projects only, not any *.vercel.app site.
+  // CORS_VERCEL_PREFIXES (comma-separated) replaces the default prefixes.
+  const prefixes = (process.env.CORS_VERCEL_PREFIXES || 'dashflow-frontend,difmo-crm-frontend')
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const vercel = origin.toLowerCase().match(/^https:\/\/([a-z0-9-]+)\.vercel\.app$/);
+  if (vercel && prefixes.some((p) => vercel[1] === p || vercel[1].startsWith(`${p}-`))) return true;
   const extra = (process.env.CORS_ORIGINS || '')
     .split(',')
     .map((o) => o.trim())
@@ -96,7 +103,11 @@ export function setupApp(app: INestApplication) {
     }
   }
 
-  if (!process.env.VERCEL) {
+  // API docs: never on Vercel, and off in production unless SWAGGER_ENABLED=true.
+  const swaggerOn =
+    !process.env.VERCEL &&
+    (process.env.NODE_ENV !== 'production' || String(process.env.SWAGGER_ENABLED || '').toLowerCase() === 'true');
+  if (swaggerOn) {
     SwaggerModule.setup('api', app, document);
   }
   return app;

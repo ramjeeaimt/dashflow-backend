@@ -3,13 +3,20 @@
   "builds": [
     {
       "src": "src/serverless.ts",
-      "use": "@vercel/node"
+      "use": "@vercel/node",
+      "config": {
+        "includeFiles": ["src/modules/mail/templates/**"]
+      }
     }
   ],
   "crons": [
     {
       "path": "/api/internal/task-alarms/tick",
       "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/internal/daily-reminders/tick",
+      "schedule": "30 3 * * *"
     }
   ],
   "routes": [

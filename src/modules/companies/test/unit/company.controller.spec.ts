@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { CompanyController } from '../../company.controller';
 import { CompanyService } from '../../company.service';
 import { JwtAuthGuard } from '../../../auth/jwt-auth.guard';
+import { AuditLogService } from '../../../audit-logs/audit-log.service';
 
 describe('CompanyController', () => {
   let controller: CompanyController;
@@ -19,6 +20,7 @@ describe('CompanyController', () => {
             create: jest.fn(),
           },
         },
+        { provide: AuditLogService, useValue: { log: jest.fn() } },
       ],
     })
       .overrideGuard(JwtAuthGuard)

@@ -41,6 +41,10 @@ export class AssistantReminder {
   @Column({ type: 'timestamp', nullable: true })
   remindAt: Date;
 
+  /** When the reminder push went out. Empty until it is due and sent. */
+  @Column({ type: 'timestamp', nullable: true })
+  sentAt: Date | null;
+
   @CreateDateColumn()
   createdAt: Date;
 }

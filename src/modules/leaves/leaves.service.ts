@@ -1,13 +1,17 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
+import { Repository, LessThanOrEqual, MoreThanOrEqual, In } from 'typeorm';
 import { Leave } from './leave.entity';
 import { CreateLeaveDto, UpdateLeaveStatusDto } from './dto/create-leave.dto';
 import { Employee } from '../employees/employee.entity';
 import { Attendance } from '../attendance/attendance.entity';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { LeavePolicyService } from '../hr/leave-policy.service';
-import { HrContext } from '../hr/hr.common';
+import { HrContext, countWorkingDays } from '../hr/hr.common';
+
+/** Note markers on attendance rows written by an approved leave (so they can be undone). */
+const AUTO_NEW_NOTE = 'Auto-generated from approved leave request';
+const AUTO_MARK = 'Auto-approved leave';
 
 @Injectable()
 export class LeavesService {
@@ -46,39 +50,29 @@ export class LeavesService {
       throw new BadRequestException("Start date cannot be after end date");
     }
 
-    // Conflict check (already approved leave)
-    const conflict = await this.leavesRepository.findOne({
-      where: {
-        employeeId: employee.id,
-        status: 'APPROVED',
-        startDate: LessThanOrEqual(createLeaveDto.endDate),
-        endDate: MoreThanOrEqual(createLeaveDto.startDate),
-      },
-    });
-
-    if (conflict) {
-      throw new BadRequestException("Leave already exists in this date range");
-    }
-
-    const pendingClash = await this.leavesRepository.findOne({
-      where: {
-        employeeId: employee.id,
-        status: 'PENDING',
-        startDate: LessThanOrEqual(createLeaveDto.endDate),
-        endDate: MoreThanOrEqual(createLeaveDto.startDate),
-      },
-    });
-    if (pendingClash) {
-      throw new BadRequestException("You already have a pending leave request for these dates");
-    }
+    // Conflict check (approved or pending leave, any letter case)
+    await this.assertNoOverlap(
+      employee.id,
+      String(createLeaveDto.startDate).slice(0, 10),
+      String(createLeaveDto.endDate).slice(0, 10),
+    );
 
     // Leave policy: resolves the type, counts working days, checks the balance
     const prepared = await this.leavePolicy.prepareLeave(employee, createLeaveDto);
     const hrSettings = await this.hrContext.settings(employee.companyId);
-    const managerStep = Boolean(hrSettings.managerApprovalForLeaves && employee.reportingManagerId);
+    // A manager who has left (or was removed) can't give the first approval: go straight to HR.
+    const manager = employee.reportingManagerId
+      ? await this.employeeRepository.findOne({ where: { id: employee.reportingManagerId } })
+      : null;
+    const managerActive = Boolean(
+      manager && !manager.isDeleted && ['active', ''].includes(String(manager.status || '').toLowerCase()),
+    );
+    const managerStep = Boolean(hrSettings.managerApprovalForLeaves && managerActive);
 
+    // An employee can't set status or the HR comment on their own request
+    const { status: _ignoredStatus, adminComment: _ignoredComment, ...requestFields } = createLeaveDto as any;
     const leave = this.leavesRepository.create({
-      ...createLeaveDto,
+      ...requestFields,
       type: prepared.type || createLeaveDto.type,
       leaveTypeId: prepared.leaveTypeId,
       days: prepared.days,
@@ -88,7 +82,7 @@ export class LeavesService {
       status: 'PENDING', // always default
       employee: employee,
       employeeId: employee.id,
-    });
+    } as Partial<Leave>);
 
     const savedLeave = await this.leavesRepository.save(leave);
 
@@ -111,11 +105,13 @@ export class LeavesService {
         leaveId: savedLeave.id,
         employeeId: employee.id,
         employeeName: empFullName,
+        employeeUserId: employee.userId,
         employeeEmail: employee.user?.email,
         startDate: createLeaveDto.startDate,
         endDate: createLeaveDto.endDate,
         reason: createLeaveDto.reason,
         companyId: employee.companyId,
+        companyName: employee.company?.name,
         companyEmail: employee.company?.email,
         attendanceAlertEmails: employee.company?.attendanceAlertEmails,
       });
@@ -205,7 +201,29 @@ export class LeavesService {
   async updateStatus(id: string, dto: UpdateLeaveStatusDto): Promise<Leave> {
     const leave = await this.findOne(id);
 
-    leave.status = dto.status.toUpperCase();
+    const current = String(leave.status || '').toUpperCase();
+    const next = String(dto.status || '').toUpperCase();
+    if (next === current) {
+      throw new BadRequestException(`This leave is already ${current.toLowerCase()}`);
+    }
+    // Allowed: pending -> approved / rejected; approved -> rejected (HR cancels it, the
+    // attendance days are given back); rejected -> approved (re-checked against the balance).
+    // Nothing goes back to pending.
+    if (next === 'PENDING') {
+      throw new BadRequestException('A decided leave cannot go back to pending. Reject it, or remove it and add a new one.');
+    }
+    if (current === 'REJECTED' && next === 'APPROVED') {
+      await this.leavePolicy.prepareLeave(leave.employee, {
+        leaveTypeId: leave.leaveTypeId || undefined,
+        type: leave.type,
+        startDate: String(leave.startDate).slice(0, 10),
+        endDate: String(leave.endDate).slice(0, 10),
+        halfDay: Boolean(leave.halfDay),
+      });
+      await this.assertNoOverlap(leave.employeeId, String(leave.startDate).slice(0, 10), String(leave.endDate).slice(0, 10), leave.id);
+    }
+
+    leave.status = next;
     // HR decided before the reporting manager did
     if (leave.managerStatus === 'pending' && leave.status !== 'PENDING') {
       leave.managerStatus = 'skipped';
@@ -222,66 +240,18 @@ export class LeavesService {
     if (dto.deductDays !== undefined) {
       leave.deductDays = dto.deductDays;
     } else if (leave.status === 'REJECTED') {
-      leave.deductDays = 2;
+      // The 2-day penalty is for a refused request, not for HR cancelling an approved one
+      leave.deductDays = current === 'APPROVED' ? 1 : 2;
     }
 
     const updatedLeave = await this.leavesRepository.save(leave);
 
 
-    // Auto-generate Attendance records if leave is APPROVED
+    // Auto-generate Attendance records if leave is APPROVED; take them back when an approved leave is cancelled
     if (updatedLeave.status === 'APPROVED') {
-      try {
-        const company = updatedLeave.employee?.company;
-        let workingDays = company?.workingDays;
-        
-        // Parse simple-json if it comes as a string (TypeORM simple-json sometimes needs it, but usually handles it. Just in case)
-        if (typeof workingDays === 'string') {
-          try { workingDays = JSON.parse(workingDays); } catch(e) {}
-        }
-        
-        if (!workingDays || !Array.isArray(workingDays) || workingDays.length === 0) {
-          workingDays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday'];
-        }
-        const workingDaysLower = workingDays.map(d => typeof d === 'string' ? d.toLowerCase() : '');
-        const daysMap = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-        
-        const start = new Date(updatedLeave.startDate);
-        const end = new Date(updatedLeave.endDate);
-        const datesToLog: string[] = [];
-
-        for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-          const dayName = daysMap[d.getDay()];
-          if (workingDaysLower.includes(dayName)) {
-            // Adjust to local ISO string (to avoid timezone shifting issues)
-            const year = d.getFullYear();
-            const month = String(d.getMonth() + 1).padStart(2, '0');
-            const day = String(d.getDate()).padStart(2, '0');
-            datesToLog.push(`${year}-${month}-${day}`);
-          }
-        }
-
-        for (const dateStr of datesToLog) {
-          const existing = await this.attendanceRepository.findOne({
-            where: { employeeId: updatedLeave.employeeId, date: dateStr as any }
-          });
-
-          if (!existing) {
-            const att = this.attendanceRepository.create({
-              employeeId: updatedLeave.employeeId,
-              date: dateStr as any,
-              status: 'leave',
-              notes: 'Auto-generated from approved leave request'
-            });
-            await this.attendanceRepository.save(att);
-          } else if (existing.status !== 'present') {
-            existing.status = 'leave';
-            existing.notes = existing.notes ? `${existing.notes} | Auto-approved leave` : 'Auto-approved leave';
-            await this.attendanceRepository.save(existing);
-          }
-        }
-      } catch (err) {
-        console.error('[LeavesService] Failed to auto-generate attendance for approved leave:', err);
-      }
+      await this.writeLeaveAttendance(updatedLeave);
+    } else if (current === 'APPROVED') {
+      await this.clearLeaveAttendance(updatedLeave.employeeId, this.leaveWorkingDates(updatedLeave));
     }
 
     try {
@@ -297,6 +267,8 @@ export class LeavesService {
         reason: updatedLeave.reason,
         adminComment: updatedLeave.adminComment,
         companyId: updatedLeave.employee?.companyId,
+        companyName: updatedLeave.employee?.company?.name,
+        actorUserId: dto.reviewedBy,
         companyEmail: updatedLeave.employee?.company?.email,
         attendanceAlertEmails: updatedLeave.employee?.company?.attendanceAlertEmails,
       });
@@ -307,28 +279,211 @@ export class LeavesService {
     return updatedLeave;
   }
 
+  /**
+   * Working dates (YYYY-MM-DD) a leave covers, by the same company calendar that
+   * counts leave days (working week, Saturday rule, full-day holidays).
+   */
+  private leaveWorkingDates(leave: Leave): string[] {
+    const company = leave.employee?.company as any;
+    const first = String(leave.startDate).slice(0, 10);
+    const last = String(leave.endDate).slice(0, 10);
+    const dates: string[] = [];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(first) || !/^\d{4}-\d{2}-\d{2}$/.test(last)) return dates;
+    const d = new Date(`${first}T00:00:00Z`);
+    const end = new Date(`${last}T00:00:00Z`);
+    while (d <= end) {
+      const iso = d.toISOString().slice(0, 10);
+      if (countWorkingDays(iso, iso, company) > 0) dates.push(iso);
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return dates;
+  }
+
+  /**
+   * Mark the leave's working days in attendance (what approval writes): 'leave', or
+   * 'half-day' for a half-day leave. Days the person really worked (a check-in) are left alone.
+   */
+  private async writeLeaveAttendance(leave: Leave): Promise<void> {
+    try {
+      const datesToLog = this.leaveWorkingDates(leave);
+      const status = leave.halfDay ? 'half-day' : 'leave';
+
+      for (const dateStr of datesToLog) {
+        const existing = await this.attendanceRepository.findOne({
+          where: { employeeId: leave.employeeId, date: dateStr as any }
+        });
+
+        if (!existing) {
+          const att = this.attendanceRepository.create({
+            employeeId: leave.employeeId,
+            date: dateStr as any,
+            status,
+            notes: AUTO_NEW_NOTE,
+          });
+          await this.attendanceRepository.save(att);
+        } else if (!existing.checkInTime && existing.status !== status) {
+          existing.status = status;
+          existing.notes = existing.notes ? `${existing.notes} | ${AUTO_MARK}` : AUTO_MARK;
+          await this.attendanceRepository.save(existing);
+        }
+      }
+    } catch (err) {
+      console.error('[LeavesService] Failed to auto-generate attendance for approved leave:', err);
+    }
+  }
+
+  /**
+   * Undo what writeLeaveAttendance wrote on `dates`: rows it created (no
+   * check-in) are removed; rows it turned into "leave" get their note back and
+   * go to present (there is a check-in) or absent. Real check-ins are kept, and
+   * leave rows marked by hand are not touched.
+   */
+  private async clearLeaveAttendance(employeeId: string, dates: string[]): Promise<void> {
+    const marker = AUTO_MARK;
+    for (const dateStr of dates) {
+      const row = await this.attendanceRepository.findOne({ where: { employeeId, date: dateStr as any } });
+      if (!row || !['leave', 'half-day'].includes(row.status)) continue;
+      const notes = String(row.notes || '');
+      if (notes === AUTO_NEW_NOTE && !row.checkInTime) {
+        await this.attendanceRepository.remove(row);
+      } else if (notes === marker || notes.endsWith(` | ${marker}`)) {
+        row.notes = notes === marker ? (null as any) : notes.slice(0, -(` | ${marker}`.length));
+        row.status = row.checkInTime ? 'present' : 'absent';
+        await this.attendanceRepository.save(row);
+      }
+    }
+  }
+
   //  CHECK IF EMPLOYEE ON LEAVE
+  /** A full-day approved leave on that date (a half-day leave still lets the person check in). */
   async isEmployeeOnLeave(employeeId: string, date: string): Promise<boolean> {
-    const leave = await this.leavesRepository.findOne({
+    const leaves = await this.leavesRepository.find({
       where: {
         employeeId,
-        status: 'APPROVED',
+        status: In(['APPROVED', 'approved']),
         startDate: LessThanOrEqual(date),
         endDate: MoreThanOrEqual(date),
       },
     });
 
-    return !!leave;
+    return leaves.some((l) => !l.halfDay);
   }
-  async update(id: string, updateLeaveDto: any): Promise<Leave> {
-    const leave = await this.leavesRepository.preload({
-      ...updateLeaveDto,
-      id,
-    });
-    if (!leave) {
-      throw new NotFoundException(`Leave with ID ${id} not found`);
+  /**
+   * Edit a leave request's details. Status, employee and review fields are never
+   * changed here (the controller sends status changes through `updateStatus`).
+   * When dates, type or half-day change, the days are worked out again and the
+   * balance, overlap and start <= end checks run again, as for a new request.
+   */
+  async update(id: string, updateLeaveDto: any, opts: { byHr?: boolean } = {}): Promise<Leave> {
+    const leave = await this.findOne(id);
+    const input = updateLeaveDto || {};
+    // The website's edit modal sends `leaveType`; the API field is `type`.
+    const typeInput = input.type ?? input.leaveType;
+
+    const nextStart = input.startDate !== undefined ? String(input.startDate).slice(0, 10) : String(leave.startDate).slice(0, 10);
+    const nextEnd = input.endDate !== undefined ? String(input.endDate).slice(0, 10) : String(leave.endDate).slice(0, 10);
+    const nextHalfDay = input.halfDay !== undefined ? Boolean(input.halfDay) : Boolean(leave.halfDay);
+    const datesChanged = nextStart !== String(leave.startDate).slice(0, 10) || nextEnd !== String(leave.endDate).slice(0, 10);
+    const typeChanged =
+      (input.leaveTypeId !== undefined && input.leaveTypeId !== leave.leaveTypeId) ||
+      (typeInput !== undefined && String(typeInput).trim().toLowerCase() !== String(leave.type || '').trim().toLowerCase());
+    const halfDayChanged = nextHalfDay !== Boolean(leave.halfDay);
+
+    const wasApproved = String(leave.status).toUpperCase() === 'APPROVED';
+    let oldDates: string[] = [];
+    if (datesChanged || typeChanged || halfDayChanged) {
+      if (wasApproved) {
+        // HR may change an approved leave while the company allows it
+        // (HR settings: allowEditApprovedLeave, on by default).
+        const allowed = opts.byHr && (await this.hrContext.settings(leave.employee?.companyId || '')).allowEditApprovedLeave;
+        if (!allowed) {
+          throw new BadRequestException(
+            opts.byHr
+              ? 'Editing approved leave is turned off for this company. Remove it and add a new one, or turn it on in HR settings.'
+              : 'This leave is already approved, so its dates or type cannot be changed. Ask HR to change it.',
+          );
+        }
+        oldDates = this.leaveWorkingDates(leave);
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextStart) || !/^\d{4}-\d{2}-\d{2}$/.test(nextEnd)) {
+        throw new BadRequestException('Dates must be in YYYY-MM-DD form');
+      }
+      if (nextStart > nextEnd) {
+        throw new BadRequestException('Start date cannot be after end date');
+      }
+      await this.assertNoOverlap(leave.employeeId, nextStart, nextEnd, leave.id);
+
+      const employee = leave.employee || (await this.employeeRepository.findOne({
+        where: { id: leave.employeeId },
+        relations: ['user', 'company'],
+      }));
+      if (!employee) throw new NotFoundException('Employee not found');
+
+      // A changed name alone picks the type by name; otherwise keep the stored type id.
+      const leaveTypeId = input.leaveTypeId !== undefined
+        ? input.leaveTypeId
+        : (typeInput !== undefined && typeChanged ? undefined : leave.leaveTypeId);
+      const prepared = await this.leavePolicy.prepareLeave(employee, {
+        leaveTypeId: leaveTypeId || undefined,
+        type: typeInput !== undefined ? typeInput : leave.type,
+        startDate: nextStart,
+        endDate: nextEnd,
+        halfDay: nextHalfDay,
+      }, leave);
+
+      leave.startDate = nextStart;
+      leave.endDate = nextEnd;
+      leave.type = prepared.type;
+      leave.leaveTypeId = prepared.leaveTypeId;
+      leave.days = prepared.days;
+      leave.halfDay = prepared.halfDay;
     }
-    return this.leavesRepository.save(leave);
+
+    if (input.reason !== undefined) {
+      leave.reason = input.reason;
+    }
+    if (input.adminComment !== undefined) {
+      leave.adminComment = input.adminComment;
+    }
+    if (input.deductDays !== undefined) {
+      leave.deductDays = input.deductDays;
+    }
+
+    const saved = await this.leavesRepository.save(leave);
+    if (wasApproved && (datesChanged || typeChanged || halfDayChanged)) {
+      // Move the attendance rows the approval wrote to the new dates
+      const newDates = new Set(this.leaveWorkingDates(saved));
+      await this.clearLeaveAttendance(saved.employeeId, oldDates.filter((d) => !newDates.has(d)));
+      await this.writeLeaveAttendance(saved);
+      await this.hrContext
+        .notifyEmployee(
+          saved.employee,
+          'Approved leave changed',
+          `HR changed your approved leave to ${saved.type}, ${saved.startDate} → ${saved.endDate} (${saved.days} day(s)).`,
+          { type: 'LEAVE_UPDATED', leaveId: saved.id },
+          'push',
+        )
+        .catch(() => undefined);
+    }
+    return saved;
+  }
+
+  /** Refuse dates that overlap another approved or pending leave of the same person. */
+  private async assertNoOverlap(employeeId: string, startDate: string, endDate: string, excludeId?: string) {
+    const clash = await this.leavesRepository
+      .createQueryBuilder('leave')
+      .where('leave.employeeId = :employeeId', { employeeId })
+      .andWhere('UPPER(leave.status) IN (:...statuses)', { statuses: ['APPROVED', 'PENDING'] })
+      .andWhere('leave.startDate <= :endDate AND leave.endDate >= :startDate', { startDate, endDate })
+      .andWhere(excludeId ? 'leave.id != :excludeId' : '1=1', { excludeId })
+      .getOne();
+    if (clash) {
+      throw new BadRequestException(
+        String(clash.status).toUpperCase() === 'APPROVED'
+          ? 'Leave already exists in this date range'
+          : 'You already have a pending leave request for these dates',
+      );
+    }
   }
 
   async delete(id: string, actorUserId?: string): Promise<void> {
@@ -336,7 +491,10 @@ export class LeavesService {
     if (!leave) {
       throw new NotFoundException('Leave record not found');
     }
+    // Take back the attendance days an approved leave wrote
+    const autoDates = String(leave.status).toUpperCase() === 'APPROVED' ? this.leaveWorkingDates(leave) : [];
     await this.leavesRepository.remove(leave);
+    if (autoDates.length) await this.clearLeaveAttendance(leave.employeeId, autoDates);
     await this.tellAboutWithdrawal(leave, actorUserId).catch(() => undefined);
   }
 

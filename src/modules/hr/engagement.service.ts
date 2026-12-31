@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { createHash } from 'crypto';
+import { createHash, createHmac } from 'crypto';
 import {
   Announcement,
   HelpdeskTicket,
@@ -168,8 +168,23 @@ export class EngagementService {
 
   // ── Surveys / eNPS ──────────────────────────────────────────────────────
 
+  /**
+   * Blocks repeat answers without saying who answered: a keyed hash, so the
+   * user list alone cannot turn a key back into a person.
+   */
   private respondentKey(surveyId: string, userId: string) {
+    const secret = (process.env.SURVEY_KEY_SECRET || process.env.JWT_SECRET || '').trim();
+    if (!secret) return this.oldRespondentKey(surveyId, userId);
+    return createHmac('sha256', secret).update(`${surveyId}:${userId}`).digest('hex');
+  }
+
+  /** The key answers were saved under before the keyed hash (still checked for repeats). */
+  private oldRespondentKey(surveyId: string, userId: string) {
     return createHash('sha256').update(`${surveyId}:${userId}`).digest('hex');
+  }
+
+  private bothKeys(surveyId: string, userId: string) {
+    return [...new Set([this.respondentKey(surveyId, userId), this.oldRespondentKey(surveyId, userId)])];
   }
 
   async listSurveys(user: any) {
@@ -182,7 +197,7 @@ export class EngagementService {
       .where('r.surveyId IN (:...ids)', { ids: rows.map((s) => s.id) })
       .groupBy('r.surveyId').getRawMany();
     const answered = new Set(
-      (await this.responses.find({ where: { surveyId: In(rows.map((s) => s.id)), respondentKey: In(rows.map((s) => this.respondentKey(s.id, user.id))) } }))
+      (await this.responses.find({ where: { surveyId: In(rows.map((s) => s.id)), respondentKey: In(rows.flatMap((s) => this.bothKeys(s.id, user.id))) } }))
         .map((r) => r.surveyId),
     );
     const today = todayIst();
@@ -232,7 +247,7 @@ export class EngagementService {
     this.ctx.assertSameCompany(user, row.companyId);
     if (row.status !== 'open' || (row.closesOn && row.closesOn < todayIst())) throw new BadRequestException('This survey is closed');
     const key = this.respondentKey(id, user.id);
-    if (await this.responses.findOne({ where: { surveyId: id, respondentKey: key } })) throw new ConflictException('You already answered this survey');
+    if (await this.responses.findOne({ where: { surveyId: id, respondentKey: In(this.bothKeys(id, user.id)) } })) throw new ConflictException('You already answered this survey');
     const clean: Record<string, any> = {};
     for (const q of row.questions) {
       const v = dto.answers?.[q.id];
@@ -265,7 +280,8 @@ export class EngagementService {
     this.ctx.assertSameCompany(user, row.companyId);
     const resp = await this.responses.find({ where: { surveyId: id }, order: { createdAt: 'ASC' } });
     // Anonymous results are only shown once enough people answered to hide who said what
-    const minForAnonymous = 3;
+    // 5, not 3: in a small team three answers are easy to match to people.
+    const minForAnonymous = 5;
     const hidden = row.anonymous && resp.length < minForAnonymous;
     const questions = row.questions.map((q) => {
       const vals = resp.map((r) => r.answers?.[q.id]).filter((v) => v !== undefined);
@@ -290,7 +306,10 @@ export class EngagementService {
       if (q.type === 'choice') {
         return { ...q, answered: vals.length, counts: (q.options || []).map((o: string) => ({ option: o, count: vals.filter((v) => v === o).length })) };
       }
-      return { ...q, answered: vals.length, comments: vals.slice(-200) };
+      // Anonymous comments in no particular order, so answer times give nobody away.
+      const comments = vals.slice(-200);
+      if (row.anonymous) comments.sort(() => Math.random() - 0.5);
+      return { ...q, answered: vals.length, comments };
     });
     return { survey: row, responses: resp.length, hidden, minForAnonymous, questions };
   }

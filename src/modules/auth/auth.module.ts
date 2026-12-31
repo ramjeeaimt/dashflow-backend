@@ -18,6 +18,7 @@ import { AccessControlModule } from '../access-control/access-control.module';
 import { DesignationModule } from '../designations/designation.module';
 import { EmployeeModule } from '../employees/employee.module';
 import { ForgotPasswordModule } from './forgot-password/forgot-password.module';
+import { MailModule } from '../mail/mail.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { ForgotPasswordModule } from './forgot-password/forgot-password.module';
     DesignationModule,
     EmployeeModule,
     NotificationsModule,
+    MailModule,
     TypeOrmModule.forFeature([BiometricCredential]),
     PassportModule,
     JwtModule.registerAsync({

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Leave } from '../leaves/leave.entity';
@@ -7,6 +7,7 @@ import { Employee } from '../employees/employee.entity';
 import { CompOffRequest, LeaveLedgerEntry, LeaveType } from './hr.entities';
 import { HrContext, countWorkingDays, dateOnly, employeeName, round2, todayIst } from './hr.common';
 import { CarryForwardDto, CompOffDto, DecisionDto, LeaveAdjustDto, LeaveEncashDto, LeaveTypeDto } from './hr.dto';
+import { isCompanyAdmin } from '../../common/platform';
 
 /** The leave types every new company starts with. HR can edit or switch them off. */
 const STANDARD_TYPES: Array<Partial<LeaveType>> = [
@@ -17,8 +18,6 @@ const STANDARD_TYPES: Array<Partial<LeaveType>> = [
   { name: 'Loss of Pay', code: 'LOP', color: '#64748b', annualQuota: 0, accrual: 'yearly', paid: false, allowNegative: true, sortOrder: 5 },
 ];
 
-const APPROVED = ['APPROVED', 'approved'];
-const PENDING = ['PENDING', 'pending'];
 
 export interface LeaveBalance {
   leaveTypeId: string;
@@ -58,9 +57,12 @@ export class LeavePolicyService {
       // Casual leave follows the quota the company already configured
       const company = await this.ctx.company(companyId);
       const cl = Number((company as any)?.casualLeavesPerYear) || 12;
-      await this.types.save(STANDARD_TYPES.map((t) => this.types.create({
-        ...t, companyId, annualQuota: t.code === 'CL' ? cl : t.annualQuota,
-      })));
+      // Two first reads at once both seed: skip rows that already exist on (companyId, code)
+      await this.types.createQueryBuilder()
+        .insert()
+        .values(STANDARD_TYPES.map((t) => ({ ...t, companyId, annualQuota: t.code === 'CL' ? cl : t.annualQuota })) as any)
+        .orIgnore()
+        .execute();
       rows = await this.types.find({ where: { companyId }, order: { sortOrder: 'ASC', name: 'ASC' } });
     }
     return includeInactive ? rows : rows.filter((r) => r.active);
@@ -113,11 +115,24 @@ export class LeavePolicyService {
       || this.matchType({ type: typeIdOrName } as Leave, types);
   }
 
-  leaveDays(leave: Pick<Leave, 'startDate' | 'endDate' | 'days' | 'halfDay'>, cal: any): number {
-    if (leave.days != null && Number.isFinite(Number(leave.days))) return Number(leave.days);
-    const start = dateOnly(leave.startDate)!;
-    const end = dateOnly(leave.endDate)!;
-    if (leave.halfDay && start === end) return 0.5;
+  /**
+   * Days a leave takes from a balance. Worked out from the calendar each time (so a
+   * holiday added or removed later is reflected); a half-day is 0.5. With `year`,
+   * only the working days inside that year count (a leave across New Year is split).
+   * The stored `days` is only used when the dates can't be read.
+   */
+  leaveDays(leave: Pick<Leave, 'startDate' | 'endDate' | 'days' | 'halfDay'>, cal: any, year?: number): number {
+    let start = dateOnly(leave.startDate);
+    let end = dateOnly(leave.endDate);
+    if (!start || !end) {
+      return leave.days != null && Number.isFinite(Number(leave.days)) ? Number(leave.days) : 0;
+    }
+    if (year) {
+      if (start < `${year}-01-01`) start = `${year}-01-01`;
+      if (end > `${year}-12-31`) end = `${year}-12-31`;
+      if (start > end) return 0;
+    }
+    if (leave.halfDay && start === end) return countWorkingDays(start, end, cal) > 0 ? 0.5 : 0;
     return countWorkingDays(start, end, cal);
   }
 
@@ -143,26 +158,56 @@ export class LeavePolicyService {
   }
 
   async balancesFor(emp: Employee, year: number, asOf = todayIst()): Promise<LeaveBalance[]> {
-    const types = await this.typesFor(emp.companyId);
-    const company = emp.company || (await this.ctx.company(emp.companyId));
+    return (await this.balancesForMany([emp], year, asOf)).get(emp.id) || [];
+  }
+
+  /**
+   * Balances for many people of one company with three queries in all (types,
+   * leaves, ledger) instead of about three per person.
+   */
+  async balancesForMany(emps: Employee[], year: number, asOf = todayIst()): Promise<Map<string, LeaveBalance[]>> {
+    const out = new Map<string, LeaveBalance[]>();
+    if (!emps.length) return out;
+    const companyId = emps[0].companyId;
+    const types = await this.typesFor(companyId);
+    const company = emps[0].company || (await this.ctx.company(companyId));
+    const ids = emps.map((e) => e.id);
     const yStart = `${year}-01-01`;
     const yEnd = `${year}-12-31`;
-    const [leaves, entries] = await Promise.all([
+    const [allLeaves, allEntries] = await Promise.all([
       this.leaves.createQueryBuilder('l')
-        .where('l.employeeId = :id', { id: emp.id })
+        .where('l.employeeId IN (:...ids)', { ids })
         .andWhere('l.startDate <= :yEnd AND l.endDate >= :yStart', { yStart, yEnd })
         .getMany(),
-      this.ledger.find({ where: { employeeId: emp.id, year } }),
+      this.ledger.find({ where: { employeeId: In(ids), year } }),
     ]);
+    for (const emp of emps) {
+      const leaves = allLeaves.filter((l) => l.employeeId === emp.id);
+      const entries = allEntries.filter((e) => e.employeeId === emp.id);
+      out.set(emp.id, this.computeBalances(emp, types, emp.company || company, leaves, entries, year, asOf));
+    }
+    return out;
+  }
 
+  private computeBalances(
+    emp: Employee,
+    types: LeaveType[],
+    company: any,
+    leaves: Leave[],
+    entries: LeaveLedgerEntry[],
+    year: number,
+    asOf: string,
+  ): LeaveBalance[] {
     return types.map((t) => {
       let used = 0;
       let pending = 0;
       for (const lv of leaves) {
         if (this.matchType(lv, types)?.id !== t.id) continue;
-        const d = this.leaveDays(lv, company);
-        if (APPROVED.includes(lv.status)) used += d;
-        else if (PENDING.includes(lv.status)) pending += d;
+        // Only the part of the leave inside this year
+        const d = this.leaveDays(lv, company, year);
+        const st = String(lv.status || '').toUpperCase();
+        if (st === 'APPROVED') used += d;
+        else if (st === 'PENDING') pending += d;
       }
       const mine = entries.filter((e) => e.leaveTypeId === t.id);
       const carriedForward = mine.filter((e) => e.kind === 'carry_forward').reduce((s, e) => s + e.days, 0);
@@ -193,7 +238,7 @@ export class LeavePolicyService {
 
   async employeeBalances(user: any, employeeId: string, year?: number) {
     const emp = await this.ctx.employee(user, employeeId);
-    await this.ctx.assertCanApprove(user, emp);
+    await this.ctx.assertCanApprove(user, emp, { viewOnly: true });
     return this.balancesFor(emp, year || Number(todayIst().slice(0, 4)));
   }
 
@@ -207,49 +252,119 @@ export class LeavePolicyService {
       relations: ['user', 'company', 'department'],
       order: { employeeCode: 'ASC' },
     });
-    const out: any[] = [];
-    for (const e of emps) {
-      out.push({
-        employeeId: e.id,
-        employeeName: employeeName(e),
-        employeeCode: e.employeeCode,
-        department: e.department?.name || null,
-        balances: await this.balancesFor(e, y),
-      });
-    }
-    return out;
+    const balances = await this.balancesForMany(emps, y);
+    return emps.map((e) => ({
+      employeeId: e.id,
+      employeeName: employeeName(e),
+      employeeCode: e.employeeCode,
+      department: e.department?.name || null,
+      balances: balances.get(e.id) || [],
+    }));
   }
 
   /**
-   * Called by LeavesService before saving a new request: resolves the type,
-   * works out the days, and refuses requests beyond the balance.
+   * Called by LeavesService before saving a new request (and again when a request's
+   * dates or type are edited): resolves the type, works out the days, and refuses
+   * requests beyond the balance. `existing` is the leave being edited, so its own
+   * current days are not counted against it.
    */
-  async prepareLeave(emp: Employee, input: { type?: string; leaveTypeId?: string; startDate: string; endDate: string; halfDay?: boolean }) {
+  async prepareLeave(
+    emp: Employee,
+    input: { type?: string; leaveTypeId?: string; startDate: string; endDate: string; halfDay?: boolean },
+    existing?: Leave,
+  ) {
     const types = await this.typesFor(emp.companyId);
     const type = this.resolveType(types, input.leaveTypeId || input.type);
+    if (!type) {
+      // An unknown type used to skip the balance check completely (unlimited leave).
+      const names = types.map((t) => t.name).join(', ');
+      throw new BadRequestException(
+        `"${input.leaveTypeId || input.type || ''}" is not one of your company's leave types. Choose one of: ${names || 'none set up yet, ask HR'}.`,
+      );
+    }
+    const startDate = dateOnly(input.startDate)!;
+    const endDate = dateOnly(input.endDate)!;
+    if (startDate > endDate) {
+      throw new BadRequestException('Start date cannot be after end date');
+    }
     const company = emp.company || (await this.ctx.company(emp.companyId));
-    const halfDay = Boolean(input.halfDay) && input.startDate === input.endDate;
-    const days = halfDay ? 0.5 : countWorkingDays(input.startDate, input.endDate, company);
+    const halfDay = Boolean(input.halfDay) && startDate === endDate;
+    const days = halfDay ? 0.5 : countWorkingDays(startDate, endDate, company);
     if (days <= 0) {
       throw new BadRequestException('These dates fall on holidays or weekly offs, so no leave is needed');
     }
-    if (type) {
-      const year = Number(input.startDate.slice(0, 4));
-      const bal = (await this.balancesFor(emp, year)).find((b) => b.leaveTypeId === type.id);
-      if (bal && !type.allowNegative && days > bal.available) {
-        throw new BadRequestException(
-          `Not enough ${type.name} balance: ${bal.available} day(s) available, ${days} requested. Choose Loss of Pay or another type.`,
-        );
+    if (!type.allowNegative) {
+      // A leave across New Year is checked against each year's balance for its own days
+      const firstYear = Number(startDate.slice(0, 4));
+      const lastYear = Number(endDate.slice(0, 4));
+      const candidate = { startDate, endDate, halfDay, days } as any;
+      for (let year = firstYear; year <= lastYear; year++) {
+        const need = this.leaveDays(candidate, company, year);
+        if (need <= 0) continue;
+        const bal = (await this.balancesFor(emp, year)).find((b) => b.leaveTypeId === type.id);
+        if (!bal) continue;
+        let available = bal.available;
+        // Editing: this leave's own current days are already in used/pending, so give them back
+        if (
+          existing &&
+          this.matchType(existing, types)?.id === type.id &&
+          ['APPROVED', 'PENDING'].includes(String(existing.status || '').toUpperCase())
+        ) {
+          available = round2(available + this.leaveDays(existing, company, year));
+        }
+        if (need > available) {
+          throw new BadRequestException(
+            `Not enough ${type.name} balance${lastYear > firstYear ? ` for ${year}` : ''}: ${available} day(s) available, ${need} requested. Choose Loss of Pay or another type.`,
+          );
+        }
       }
     }
-    return { leaveTypeId: type?.id ?? null, type: type?.name ?? input.type, days, halfDay };
+    return { leaveTypeId: type.id, type: type.name, days, halfDay };
+  }
+
+  /**
+   * Re-count the stored `days` of pending / approved leaves that touch `dates`
+   * (call after a holiday is added, moved or removed). Balances already count
+   * from the calendar; this keeps the stored number shown on screens in step.
+   */
+  async recountLeaveDays(companyId: string, dates: string[]): Promise<number> {
+    const list = [...new Set((dates || []).map((d) => String(d).slice(0, 10)).filter(Boolean))].sort();
+    if (!companyId || !list.length) return 0;
+    const company = await this.ctx.company(companyId);
+    const rows = await this.leaves.createQueryBuilder('l')
+      .innerJoin('l.employee', 'e')
+      .where('e.companyId = :companyId', { companyId })
+      .andWhere("UPPER(l.status) IN ('PENDING', 'APPROVED')")
+      .andWhere('l.startDate <= :last AND l.endDate >= :first', { first: list[0], last: list[list.length - 1] })
+      .getMany();
+    const changed: Leave[] = [];
+    for (const lv of rows) {
+      const s = dateOnly(lv.startDate)!;
+      const e = dateOnly(lv.endDate)!;
+      if (!list.some((d) => d >= s && d <= e)) continue;
+      const days = this.leaveDays(lv, company);
+      if (Number(lv.days) !== days) {
+        lv.days = days;
+        changed.push(lv);
+      }
+    }
+    if (changed.length) await this.leaves.save(changed);
+    return changed.length;
   }
 
   // ── HR actions on balances ──────────────────────────────────────────────
 
+  /** HR can't change their own balance or pay themselves (company admin / platform team exempt). */
+  private assertNotSelf(user: any, emp: Employee, what: string) {
+    if (emp.userId && emp.userId === user?.id && !isCompanyAdmin(user) && !this.ctx.isSuperAdmin(user)) {
+      throw new ForbiddenException(`You cannot ${what} your own leave balance. Another HR person must do it.`);
+    }
+  }
+
   async adjust(user: any, dto: LeaveAdjustDto) {
     this.ctx.assertHr(user);
     const emp = await this.ctx.employee(user, dto.employeeId);
+    this.assertNotSelf(user, emp, 'adjust');
     const type = await this.typeInCompany(dto.leaveTypeId, emp.companyId);
     const entry = await this.ledger.save(this.ledger.create({
       companyId: emp.companyId,
@@ -270,6 +385,7 @@ export class LeavePolicyService {
   async encash(user: any, dto: LeaveEncashDto) {
     this.ctx.assertHr(user);
     const emp = await this.ctx.employee(user, dto.employeeId);
+    this.assertNotSelf(user, emp, 'encash');
     const type = await this.typeInCompany(dto.leaveTypeId, emp.companyId);
     if (!type.encashable) throw new BadRequestException(`${type.name} cannot be encashed`);
     const year = dto.year || Number(todayIst().slice(0, 4));
@@ -279,8 +395,16 @@ export class LeavePolicyService {
     }
     // Default value: one day's gross pay (monthly salary / 30) per day
     const perDay = (Number(String(emp.salary || '0').replace(/[^\d.]/g, '')) || 0) / 30;
-    const amount = dto.amount ?? round2(perDay * dto.days);
-    return this.ledger.save(this.ledger.create({
+    const maxAmount = round2(perDay * dto.days);
+    // A typed amount may be lower (policy) but never above days × one day's gross pay
+    if (dto.amount != null && perDay > 0 && dto.amount > maxAmount) {
+      throw new BadRequestException(`The amount can be at most ₹${maxAmount} (${dto.days} day(s) × one day's gross pay)`);
+    }
+    if (dto.amount != null && perDay <= 0 && !isCompanyAdmin(user) && !this.ctx.isSuperAdmin(user)) {
+      throw new BadRequestException('This person has no salary on record, so only the company admin can type an amount');
+    }
+    const amount = dto.amount ?? maxAmount;
+    const saved = await this.ledger.save(this.ledger.create({
       companyId: emp.companyId,
       employeeId: emp.id,
       leaveTypeId: type.id,
@@ -291,6 +415,13 @@ export class LeavePolicyService {
       note: dto.note || `Encashed ${dto.days} day(s)`,
       createdById: user.id,
     }));
+    // Tell the employee (never the HR person who did it). No amount in the push.
+    if (emp.userId && emp.userId !== user?.id) {
+      await this.ctx.notifyEmployee(emp, 'Leave encashed',
+        `${dto.days} day(s) of ${type.name} (${year}) were encashed. Your leave balance now shows the change.`,
+        { type: 'LEAVE_ENCASHED', leaveTypeId: type.id, year }, 'push');
+    }
+    return saved;
   }
 
   /** Move unused balance into next year, capped per type. Safe to re-run. */
@@ -304,29 +435,39 @@ export class LeavePolicyService {
       relations: ['company'],
     });
     const nextYear = dto.fromYear + 1;
-    let entries = 0;
+    // Balances for everyone in one go, then one delete and one batched insert
+    const all = await this.balancesForMany(emps, dto.fromYear, `${dto.fromYear}-12-31`);
+    const rows: LeaveLedgerEntry[] = [];
     for (const emp of emps) {
-      const balances = await this.balancesFor(emp, dto.fromYear, `${dto.fromYear}-12-31`);
+      const balances = all.get(emp.id) || [];
       for (const t of types) {
-        await this.ledger.delete({ employeeId: emp.id, leaveTypeId: t.id, year: nextYear, kind: 'carry_forward' });
         const b = balances.find((x) => x.leaveTypeId === t.id);
         // Pending requests are not used yet, so they don't reduce what carries over
         const left = b ? b.available + b.pending : 0;
         const days = Math.min(Math.max(0, left), t.carryForwardMax);
         if (days <= 0) continue;
-        await this.ledger.save(this.ledger.create({
+        rows.push(this.ledger.create({
           companyId, employeeId: emp.id, leaveTypeId: t.id, year: nextYear,
           kind: 'carry_forward', days, note: `Carried forward from ${dto.fromYear}`, createdById: user.id,
         }));
-        entries++;
       }
     }
+    if (emps.length) {
+      await this.ledger.delete({
+        employeeId: In(emps.map((e) => e.id)),
+        leaveTypeId: In(types.map((t) => t.id)),
+        year: nextYear,
+        kind: 'carry_forward',
+      } as any);
+    }
+    for (let i = 0; i < rows.length; i += 500) await this.ledger.save(rows.slice(i, i + 500));
+    const entries = rows.length;
     return { employees: emps.length, entries, message: `Carried balances from ${dto.fromYear} into ${nextYear}` };
   }
 
   async ledgerFor(user: any, employeeId: string, year?: number) {
     const emp = employeeId === 'me' ? await this.ctx.meOrFail(user) : await this.ctx.employee(user, employeeId);
-    if (employeeId !== 'me') await this.ctx.assertCanApprove(user, emp);
+    if (employeeId !== 'me') await this.ctx.assertCanApprove(user, emp, { viewOnly: true });
     return this.ledger.find({
       where: { employeeId: emp.id, ...(year ? { year } : {}) },
       order: { createdAt: 'DESC' },

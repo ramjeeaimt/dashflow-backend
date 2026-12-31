@@ -30,6 +30,10 @@ export class AuditLog {
   @Column({ nullable: true })
   ipAddress: string;
 
+  /** The company acted on (not the actor's main company). */
+  @Column({ type: 'varchar', nullable: true })
+  companyId: string | null;
+
   @CreateDateColumn()
   createdAt: Date;
 }

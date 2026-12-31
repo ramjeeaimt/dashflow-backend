@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -176,7 +177,7 @@ export class DocumentsController {
   @ManageDocuments()
   @UseInterceptors(
     AnyFilesInterceptor({
-      limits: { fileSize: 15 * 1024 * 1024, files: 200, fieldSize: 8 * 1024 * 1024 },
+      limits: { fileSize: 5 * 1024 * 1024, files: 200, fieldSize: 8 * 1024 * 1024 },
     }),
   )
   async send(
@@ -185,6 +186,12 @@ export class DocumentsController {
     @Body() body: any,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
+    // All PDFs together stay small enough to hold in memory (DOCUMENT_SEND_MAX_MB, default 60).
+    const capMb = Number(process.env.DOCUMENT_SEND_MAX_MB) > 0 ? Number(process.env.DOCUMENT_SEND_MAX_MB) : 60;
+    const total = (files || []).reduce((sum, f) => sum + (f?.size || f?.buffer?.length || 0), 0);
+    if (total > capMb * 1024 * 1024) {
+      throw new BadRequestException(`The PDFs add up to more than ${capMb} MB. Send to fewer people at a time.`);
+    }
     const dto = await this.service.parseSendPayload(body);
     return this.service.send(req.user, id, dto, files || [], req.headers?.origin);
   }

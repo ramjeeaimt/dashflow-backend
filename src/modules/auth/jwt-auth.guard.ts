@@ -5,10 +5,11 @@ import { subscriptionState } from '../../common/plans';
 
 // Still allowed once a subscription has run out, so people can sign in and out,
 // read notifications, and the admin can see and renew the subscription.
+// Matched against the path only (no query string), from its start.
 const ALWAYS_WRITABLE = [
-  /\/auth\//,
-  /\/system-company\/me\/subscription/,
-  /\/notifications/,
+  /^(\/api)?\/auth\//,
+  /^(\/api)?\/system-company\/me\/subscription(\/|$)/,
+  /^(\/api)?\/notifications(\/|$)/,
 ];
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -38,7 +39,8 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       );
     }
 
-    const url = String(req.originalUrl || req.url || '');
+    // The query string is not part of the route: "?x=/notifications" must not unlock writes.
+    const url = String(req.originalUrl || req.url || '').split('?')[0].split('#')[0];
     if (!READ_METHODS.has(req.method) && !ALWAYS_WRITABLE.some((re) => re.test(url))) {
       const state = subscriptionState(company);
       if (state.locked) {

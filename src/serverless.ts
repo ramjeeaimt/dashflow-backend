@@ -1,3 +1,8 @@
+/**
+ * Vercel entry point. Limits of this deploy: no socket.io (no live toasts or
+ * Team Chat live updates; the website talks to the VPS for those) and no
+ * @Cron jobs (vercel.json calls the tick URLs instead). Run cron in one place.
+ */
 let server: any = null;
 
 async function bootstrap() {
@@ -18,24 +23,17 @@ async function bootstrap() {
 }
 
 export default async function handler(req: any, res: any) {
-  const allowedOrigins = [
-    'https://dashflow-frontend.vercel.app',
-    'https://dashflow-backend.vercel.app',
-    'https://difmo-crm-frontend.vercel.app',
-    'https://difmo-crm-backend.vercel.app',
-    'http://localhost:5173',
-    'http://localhost:5174',
-    'http://localhost:3000',
-    'http://127.0.0.1:5173',
-  ];
-
+  // Same origin list as the normal server (setup.ts): an unknown origin gets
+  // no CORS header, so a browser on another site cannot call us with cookies.
+  const { isOriginAllowed } = await import('./setup');
   const origin = req.headers?.origin;
-  const isAllowed = !origin || allowedOrigins.includes(origin) || (origin && origin.endsWith('.vercel.app'));
-
-  if (isAllowed && origin) {
+  if (origin && isOriginAllowed(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  } else if (origin) {
+    if (req.method === 'OPTIONS') return res.status(403).end();
   } else {
-    res.setHeader('Access-Control-Allow-Origin', origin || 'https://dashflow-frontend.vercel.app');
+    res.setHeader('Access-Control-Allow-Origin', 'https://dashflow-frontend.vercel.app');
   }
 
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -65,8 +63,6 @@ export default async function handler(req: any, res: any) {
       return res.status(500).json({
         statusCode: 500,
         message: 'Internal Server Error during serverless bootstrap',
-        error: error?.message || String(error),
-        stack: error?.stack,
       });
     }
   }

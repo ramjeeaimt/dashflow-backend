@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { MailerService } from '@nestjs-modules/mailer';
-import { In, IsNull, Not, Repository } from 'typeorm';
+import { In, IsNull, MoreThanOrEqual, Not, Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -19,6 +19,7 @@ import { Company } from '../companies/company.entity';
 import { EmployeeExit } from '../offboarding/employee-exit.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { isOriginAllowed } from '../../setup';
+import { isPlatformAdmin } from '../../common/platform';
 import {
   CompanyDocument,
   DocumentAcknowledgement,
@@ -34,7 +35,6 @@ import {
   UpdateDocumentDto,
 } from './dto/documents.dto';
 
-const SUPER_ADMIN_EMAILS = ['admin@difmo.com', 'info@difmo.com', 'hello@system.com'];
 const MAX_DESIGN_BYTES = 3 * 1024 * 1024;
 const MAX_PAGES = 30;
 const EXITED_STATUSES = ['inactive', 'terminated'];
@@ -88,7 +88,7 @@ export class DocumentsService {
   // ── helpers ────────────────────────────────────────────────────────────
 
   private isSuperAdmin(user: any) {
-    return SUPER_ADMIN_EMAILS.includes(String(user?.email || '').toLowerCase());
+    return isPlatformAdmin(user);
   }
 
   private companyOf(user: any): string | undefined {
@@ -333,9 +333,10 @@ export class DocumentsService {
         where: { companyId, status: In(['notice_period', 'completed']) },
         order: { createdAt: 'DESC' },
       }),
-      // Clients created before companies were tracked have no companyId.
+      // Only this company's clients. Old clients with no company are not
+      // offered (they showed in every company); give them a company first.
       this.clientRepo.find({
-        where: [{ companyId }, { companyId: IsNull() }],
+        where: { companyId },
         order: { name: 'ASC' },
       }),
     ]);
@@ -418,7 +419,7 @@ export class DocumentsService {
         ? this.employeeRepo.find({ where: { id: In(employeeIds), companyId, isDeleted: false }, relations: ['user'] })
         : Promise.resolve([] as Employee[]),
       clientIds.length
-        ? this.clientRepo.find({ where: [{ id: In(clientIds), companyId }, { id: In(clientIds), companyId: IsNull() }] })
+        ? this.clientRepo.find({ where: { id: In(clientIds), companyId } })
         : Promise.resolve([] as Client[]),
     ]);
     const employeeById = new Map(employees.map((e) => [e.id, e]));
@@ -430,6 +431,24 @@ export class DocumentsService {
       if (!isPdf) throw new BadRequestException(`${f.originalname || f.fieldname} is not a PDF`);
       pdfByField.set(f.fieldname, f);
     }
+
+    // Typed addresses (not employees or clients): a daily cap per company so
+    // the company mail server is not used for bulk mail.
+    const typed = dto.recipients.filter((r) => r.type === 'email').length;
+    if (typed) {
+      const cap = this.dailyEmailCap();
+      const since = new Date();
+      since.setHours(0, 0, 0, 0);
+      const already = await this.deliveryRepo.count({
+        where: { companyId, recipientType: 'email', sentAt: MoreThanOrEqual(since) },
+      });
+      if (already + typed > cap) {
+        throw new BadRequestException(
+          `At most ${cap} typed email addresses per day (${already} used today). Pick employees or clients, or try tomorrow.`,
+        );
+      }
+    }
+    const expiresAt = this.linkExpiry(new Date());
 
     const rows: DocumentDelivery[] = [];
     const pdfFields: (string | undefined)[] = []; // parallel to rows
@@ -480,6 +499,7 @@ export class DocumentsService {
           subject: dto.subject?.trim() || null,
           message: dto.message?.trim() || null,
           accessToken: this.newToken(),
+          expiresAt,
           requireAcknowledgement: !!dto.requireAcknowledgement,
           sentById: user.id,
           sentByName: fullName(user),
@@ -495,12 +515,12 @@ export class DocumentsService {
     let emailedCount = 0;
     if (dto.sendEmail) {
       const base = this.appUrl(origin);
-      for (let i = 0; i < saved.length; i++) {
+      const sendOne = async (i: number) => {
         const row = saved[i];
         if (!row.recipientEmail) {
           row.emailError = 'No email address';
           failed.push({ name: row.recipientName, error: row.emailError });
-          continue;
+          return;
         }
         const pdf = pdfFields[i] ? pdfByField.get(pdfFields[i]!) : undefined;
         try {
@@ -526,6 +546,10 @@ export class DocumentsService {
           failed.push({ name: row.recipientName, error: row.emailError });
           this.logger.warn(`Document email to ${row.recipientEmail} failed: ${row.emailError}`);
         }
+      };
+      // A few at a time instead of one by one.
+      for (let start = 0; start < saved.length; start += 5) {
+        await Promise.all(saved.slice(start, start + 5).map((_, k) => sendOne(start + k)));
       }
       await this.deliveryRepo.save(saved);
     }
@@ -729,10 +753,28 @@ export class DocumentsService {
 
   // ── Public link (no login) ─────────────────────────────────────────────
 
+  /** Days a no-login link works (DOCUMENT_LINK_DAYS, default 30; 0 = never expires). */
+  private linkExpiry(from: Date | null | undefined): Date | null {
+    const raw = Number(process.env.DOCUMENT_LINK_DAYS ?? 30);
+    const days = Number.isFinite(raw) && raw >= 0 ? raw : 30;
+    if (!days || !from) return null;
+    return new Date(new Date(from).getTime() + days * 24 * 60 * 60 * 1000);
+  }
+
+  /** Typed email addresses one company may send documents to per day (DOCUMENT_EMAIL_DAILY_CAP, default 500). */
+  private dailyEmailCap(): number {
+    const raw = Number(process.env.DOCUMENT_EMAIL_DAILY_CAP ?? 500);
+    return Number.isFinite(raw) && raw > 0 ? raw : 500;
+  }
+
   async byToken(token: string) {
     if (!/^[a-f0-9]{48}$/.test(token || '')) throw new NotFoundException('This link is not valid');
     const row = await this.deliveryRepo.findOne({ where: { accessToken: token } });
     if (!row || row.revokedAt) throw new NotFoundException('This document is no longer available');
+    const expiry = row.expiresAt || this.linkExpiry(row.sentAt);
+    if (expiry && expiry.getTime() < Date.now()) {
+      throw new NotFoundException('This link has expired. Ask the sender for a new one.');
+    }
     if (!row.viewedAt) {
       row.viewedAt = new Date();
       await this.deliveryRepo.update(row.id, { viewedAt: row.viewedAt });

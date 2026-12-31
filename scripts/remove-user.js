@@ -1,6 +1,8 @@
 const { Client } = require('pg');
 
-const url = "postgresql://postgres.raqaqsmmmbjjhnvxjmyy:O6x5zmzc6ekjfuMy@aws-1-ap-south-1.pooler.supabase.com:6543/staging";
+// Database address from the environment only; never write it in the file.
+const url = process.env.DATABASE_URL || process.env.DATABASE_URL_DEV;
+if (!url) { console.error('Set DATABASE_URL (or DATABASE_URL_DEV) first.'); process.exit(1); }
 
 const client = new Client({
   connectionString: url,

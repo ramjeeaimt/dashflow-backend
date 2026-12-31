@@ -8,6 +8,8 @@ import {
 } from 'typeorm';
 
 @Entity('chat_channels')
+// One DM per pair of people (migration 2027-01-01-group5-chat-unique.sql).
+@Index('UQ_chat_channels_company_dmkey', ['companyId', 'dmKey'], { unique: true, where: '"dmKey" IS NOT NULL' })
 export class ChatChannel {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -84,6 +86,10 @@ export interface ChatAttachment {
 }
 
 @Entity('chat_messages')
+// A resent message (same id from the phone) is stored once.
+@Index('UQ_chat_messages_client_id', ['channelId', 'senderUserId', 'clientMessageId'], {
+  unique: true, where: '"clientMessageId" IS NOT NULL',
+})
 export class ChatMessage {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -117,6 +123,10 @@ export class ChatMessage {
 
   @Column({ type: 'simple-json', nullable: true })
   reactions: Record<string, string[]> | null;
+
+  /** Id the sending app made up for this message, so a retry is not saved twice. */
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  clientMessageId: string | null;
 
   @Column({ type: 'boolean', default: false })
   isPinned: boolean;

@@ -27,14 +27,22 @@ export class LeaveListener {
     }
 
     if (companyId) {
-      const allEmployees = await this.employeeRepository.find({
-        where: { companyId, isDeleted: false },
-        relations: ['user', 'user.roles'],
-      });
-      const companyAdmins = allEmployees
-        .filter(emp => emp.user?.email && emp.user?.roles?.some(role => ['admin', 'super admin', 'superadmin', 'manager'].includes(role.name.toLowerCase())))
-        .map(emp => emp.user.email);
-      adminEmails.push(...companyAdmins);
+      // Only the people holding an admin / manager role, not every employee of the company
+      const admins = await this.employeeRepository
+        .createQueryBuilder('employee')
+        .innerJoin('employee.user', 'user')
+        .innerJoin('user.roles', 'role')
+        .leftJoin('role.company', 'roleCompany')
+        .select('user.email', 'email')
+        .where('employee.companyId = :companyId AND employee.isDeleted = false', { companyId })
+        // Admin / manager by name, or a role of this company with the "Admin role" tick.
+        .andWhere(
+          '(LOWER(role.name) IN (:...names) OR (role.isAdmin = true AND roleCompany.id = :companyId))',
+          { names: ['admin', 'super admin', 'superadmin', 'manager'] },
+        )
+        .distinct(true)
+        .getRawMany();
+      adminEmails.push(...admins.map((a) => a.email).filter(Boolean));
     }
 
     if (companyEmail) {
@@ -44,16 +52,27 @@ export class LeaveListener {
     return [...new Set(adminEmails)].filter(email => !!email);
   }
 
+  /** Push title prefix: the employee's own company, not a fixed name. */
+  private prefix(companyName?: string) {
+    return companyName ? `${companyName}: ` : '';
+  }
+
+  private frontendUrl() {
+    return (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+  }
+
   @OnEvent('leave.requested', { async: true })
   async handleLeaveRequested(payload: {
     leaveId: string;
     employeeId: string;
     employeeName: string;
+    employeeUserId?: string;
     employeeEmail?: string;
     startDate: string | Date;
     endDate: string | Date;
     reason: string;
     companyId: string;
+    companyName?: string;
     companyEmail?: string;
     attendanceAlertEmails?: string;
   }) {
@@ -62,11 +81,12 @@ export class LeaveListener {
     // Real-time Notification to Admin
     try {
       await this.notificationsService.send({
-        title: 'Difmo Pvt Ltd: New Leave Request',
+        title: `${this.prefix(payload.companyName)}New Leave Request`,
         message: `${payload.employeeName} has applied for leave from ${String(payload.startDate)} to ${String(payload.endDate)}.`,
         type: 'push',
         recipientFilter: 'admin',
         companyId: payload.companyId,
+        excludeUserIds: payload.employeeUserId ? [payload.employeeUserId] : undefined,
         metadata: {
           type: 'LEAVE_REQUEST',
           employeeName: payload.employeeName,
@@ -83,7 +103,7 @@ export class LeaveListener {
     // Direct Confirmation Email to Employee who submitted the leave request
     try {
       if (payload.employeeEmail) {
-        const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+        const frontendUrl = this.frontendUrl();
         await this.mailService.sendLeaveStatusEmail(payload.employeeEmail, {
           employeeName: payload.employeeName,
           status: 'REQUESTED',
@@ -135,6 +155,8 @@ export class LeaveListener {
     reason: string;
     adminComment?: string;
     companyId: string;
+    companyName?: string;
+    actorUserId?: string;
     companyEmail?: string;
     attendanceAlertEmails?: string;
   }) {
@@ -144,7 +166,7 @@ export class LeaveListener {
     try {
       if (payload.employeeUserId) {
         await this.notificationsService.send({
-          title: `Difmo Pvt Ltd: Leave ${payload.status}`,
+          title: `${this.prefix(payload.companyName)}Leave ${payload.status}`,
           message: `Your leave application has been ${payload.status.toLowerCase()}.${payload.adminComment ? ` Admin Note: ${payload.adminComment}` : ''}`,
           type: 'push',
           recipientFilter: 'employees',
@@ -165,11 +187,12 @@ export class LeaveListener {
     // Notification to Admin
     try {
       await this.notificationsService.send({
-        title: `Difmo Pvt Ltd: Leave Request ${payload.status.charAt(0) + payload.status.slice(1).toLowerCase()}`,
+        title: `${this.prefix(payload.companyName)}Leave Request ${payload.status.charAt(0) + payload.status.slice(1).toLowerCase()}`,
         message: `Leave request for ${payload.employeeName} has been ${payload.status.toLowerCase()}.`,
         type: 'push',
         recipientFilter: 'admin',
         companyId: payload.companyId,
+        excludeUserIds: payload.actorUserId ? [payload.actorUserId] : undefined,
         metadata: {
           type: 'LEAVE_STATUS_UPDATED',
           leaveId: payload.leaveId,
@@ -192,7 +215,7 @@ export class LeaveListener {
           endDate: String(payload.endDate),
           userReason: payload.reason,
           adminComment: payload.adminComment,
-          actionUrl: 'https://dashflow-frontend.vercel.app/employee/leaves',
+          actionUrl: `${this.frontendUrl()}/employee/leaves`,
           companyId: payload.companyId,
         });
       }

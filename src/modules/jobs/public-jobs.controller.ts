@@ -1,42 +1,32 @@
-import { Controller, Get, Post, Patch, Delete, Query, Body, Param } from '@nestjs/common';
+import { Controller, Get, Post, Query, Body, Param, ParseUUIDPipe, UseGuards } from '@nestjs/common';
+import { RateLimit, RateLimitGuard } from '../auth/rate-limit.guard';
 import { JobsService } from './jobs.service';
 
+/**
+ * The public careers site: no login. It may only list open jobs, read one,
+ * and apply. Managing jobs and reading applications needs a login (/jobs).
+ */
 @Controller('public/jobs')
 export class PublicJobsController {
   constructor(private readonly jobsService: JobsService) {}
 
   @Get()
   async listJobs(@Query() q: any) {
-    return this.jobsService.listJobs();
-  }
-
-  @Post()
-  async createJob(@Body() body: any) {
-    return this.jobsService.createJob(body);
-  }
-
-  @Get('applications')
-  async listApplications(@Query() q: any) {
-    return this.jobsService.listApplications(q);
+    return this.jobsService.listJobs(q);
   }
 
   @Get(':id')
-  async getJob(@Param('id') id: string) {
+  async getJob(@Param('id', ParseUUIDPipe) id: string) {
     return this.jobsService.getJob(id);
   }
 
-  @Patch(':id')
-  async updateJob(@Param('id') id: string, @Body() body: any) {
-    return this.jobsService.updateJob(id, body);
-  }
-
-  @Delete(':id')
-  async deleteJob(@Param('id') id: string) {
-    return this.jobsService.deleteJob(id);
-  }
-
+  // A few applications a minute per address/email: stops form spam.
   @Post(':jobId/applications')
-  async createApplication(@Param('jobId') jobId: string, @Body() body: any) {
-    return this.jobsService.createApplication(jobId, body);
+  @UseGuards(RateLimitGuard)
+  @RateLimit(5)
+  async createApplication(@Param('jobId', ParseUUIDPipe) jobId: string, @Body() body: any) {
+    // Only what an applicant fills in; never a status or another job.
+    const { id: _id, status: _status, job: _job, jobId: _jobId, ...fields } = body || {};
+    return this.jobsService.createApplication(jobId, fields, true);
   }
 }

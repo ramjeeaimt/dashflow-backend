@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Employee } from '../employees/employee.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Department } from './department.entity';
@@ -53,6 +54,13 @@ export class DepartmentService {
   }
 
   async remove(id: string): Promise<void> {
+    // People still in it would hit the employee link and fail with a raw error.
+    const inUse = await this.departmentRepository.manager.count(Employee, { where: { departmentId: id, isDeleted: false } });
+    if (inUse) {
+      throw new BadRequestException(`Move the ${inUse} employee(s) in this department to another one first.`);
+    }
+    // Removed employees keep no link to a department that is gone.
+    await this.departmentRepository.manager.update(Employee, { departmentId: id }, { departmentId: null } as any);
     const result = await this.departmentRepository.delete(id);
     if (result.affected === 0) {
       throw new NotFoundException(`Department with ID ${id} not found`);

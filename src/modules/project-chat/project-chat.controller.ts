@@ -19,6 +19,7 @@ import { AbilitiesGuard } from '../access-control/abilities.guard';
 import { CheckAbilities } from '../access-control/abilities.decorator';
 import { Action } from '../access-control/ability.factory';
 import { ProjectChatService } from './project-chat.service';
+import { CHAT_UPLOAD_MAX_BYTES } from './chat-files';
 
 /**
  * Project team chat. Uses the `task` read ability (every employee has it);
@@ -47,9 +48,10 @@ export class ProjectChatController {
     @Param('projectId', ParseUUIDPipe) projectId: string,
     @Query('before') before: string,
     @Query('limit') limit: string,
+    @Query('beforeId') beforeId: string,
     @Request() req: any,
   ) {
-    return this.chat.list(projectId, await this.chat.actor(req.user), before, Number(limit) || 40);
+    return this.chat.list(projectId, await this.chat.actor(req.user), before, Number(limit) || 40, beforeId);
   }
 
   @Post('projects/:projectId/messages')
@@ -64,11 +66,19 @@ export class ProjectChatController {
     return this.chat.remove(id, await this.chat.actor(req.user));
   }
 
-  /** Any file: photo, video, audio, PDF, document. Up to 50 MB. */
+  /**
+   * Photo, video, audio, PDF or document (see chat-files.ts for the list and
+   * limits). Send `projectId` with the file; the person must be on that team.
+   */
   @Post('upload')
   @CheckAbilities({ action: Action.Read, subject: 'task' })
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 50 * 1024 * 1024 } }))
-  async upload(@UploadedFile() file: Express.Multer.File) {
-    return this.chat.upload(file);
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: CHAT_UPLOAD_MAX_BYTES, files: 1 } }))
+  async upload(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('projectId') projectId: string,
+    @Query('projectId') projectIdQuery: string,
+    @Request() req: any,
+  ) {
+    return this.chat.upload(file, await this.chat.actor(req.user), projectId || projectIdQuery);
   }
 }

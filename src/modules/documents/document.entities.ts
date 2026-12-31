@@ -175,6 +175,13 @@ export class DocumentDelivery {
   /** Revoked copies disappear from the employee's app and the link stops working. */
   @Column({ type: 'timestamptz', nullable: true })
   revokedAt: Date | null;
+
+  /**
+   * When the no-login link stops working (signed-in viewing is not affected).
+   * Null on rows sent before this column: then sentAt + DOCUMENT_LINK_DAYS.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  expiresAt: Date | null;
 }
 
 /**
