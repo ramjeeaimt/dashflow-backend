@@ -21,11 +21,17 @@ export class CloudinaryService {
     });
   }
 
-  /** Any file type (video, PDF, zip…): Cloudinary picks image/video/raw. */
-  uploadAnyFile(file: Express.Multer.File): Promise<CloudinaryResponse> {
+  /** Any file type (video, PDF, zip…): PDFs/docs use 'raw' so Cloudinary does not 401 them. */
+  uploadAnyFile(file: Express.Multer.File, folder = 'dashflow/chat'): Promise<CloudinaryResponse> {
+    const isMedia =
+      file.mimetype?.startsWith('image/') || file.mimetype?.startsWith('video/');
     return new Promise<CloudinaryResponse>((resolve, reject) => {
       const uploadStream = cloudinary.uploader.upload_stream(
-        { resource_type: 'auto', folder: 'dashflow/chat', use_filename: true },
+        {
+          resource_type: isMedia ? 'auto' : 'raw',
+          folder,
+          use_filename: true,
+        },
         (error, result) => {
           if (error) return reject(error);
           if (!result) return reject(new Error('Cloudinary upload failed: no result returned'));

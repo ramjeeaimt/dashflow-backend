@@ -191,7 +191,7 @@ export class ProjectsController {
   ) {
     await this.assertOwnProject(id, req.user);
     if (!file) throw new BadRequestException('File is required');
-    const uploaded: any = await this.cloudinary.uploadAnyFile(file);
+    const uploaded: any = await this.cloudinary.uploadAnyFile(file, 'dashflow/projects');
     return this.projectsService.addAttachment(id, {
       id: randomUUID(),
       name: file.originalname,
