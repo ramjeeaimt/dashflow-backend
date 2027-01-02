@@ -57,6 +57,9 @@ export class Project {
   isCompanyProject: boolean;
 
   // Financials
+  @Column({ nullable: true, default: 'INR' })
+  currency: string;
+
   @Column({ nullable: true, type: 'numeric', default: 0 })
   totalPayment: number;
 
@@ -65,6 +68,17 @@ export class Project {
 
   @Column({ nullable: true, default: 0 })
   budget: number;
+
+  @Column({ type: 'jsonb', nullable: true, default: () => "'[]'" })
+  attachments: {
+    id: string;
+    name: string;
+    url: string;
+    publicId?: string;
+    mimeType?: string;
+    size?: number;
+    uploadedAt?: string;
+  }[];
 
   // Team
   @Column({ nullable: true, type: 'simple-array' })

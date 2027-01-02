@@ -8,12 +8,19 @@ import {
   Delete,
   Query,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
+  BadRequestException,
   Request,
   NotFoundException,
   ForbiddenException,
   ParseUUIDPipe,
 } from '@nestjs/common';
 import { companyIdOf, isCompanyAdmin, isPlatformAdmin } from '../../common/platform';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Express } from 'express';
+import { randomUUID } from 'crypto';
+import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { ProjectsService } from './projects.service';
 import { TasksService } from './tasks.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -27,6 +34,7 @@ export class ProjectsController {
   constructor(
     private readonly projectsService: ProjectsService,
     private readonly tasksService: TasksService,
+    private readonly cloudinary: CloudinaryService,
   ) { }
 
   // Clients
@@ -171,6 +179,39 @@ export class ProjectsController {
     // A project never moves to another company.
     const { companyId, company, client, ...changes } = data || {};
     return this.projectsService.updateProject(id, changes);
+  }
+
+  @Post(':id/attachments')
+  @CheckAbilities({ action: Action.Update, subject: 'project' })
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 15 * 1024 * 1024 } }))
+  async uploadAttachment(
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Request() req: any,
+  ) {
+    await this.assertOwnProject(id, req.user);
+    if (!file) throw new BadRequestException('File is required');
+    const uploaded: any = await this.cloudinary.uploadAnyFile(file);
+    return this.projectsService.addAttachment(id, {
+      id: randomUUID(),
+      name: file.originalname,
+      url: uploaded.secure_url,
+      publicId: uploaded.public_id,
+      mimeType: file.mimetype,
+      size: file.size,
+      uploadedAt: new Date().toISOString(),
+    });
+  }
+
+  @Delete(':id/attachments/:attachmentId')
+  @CheckAbilities({ action: Action.Update, subject: 'project' })
+  async deleteAttachment(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+  ) {
+    await this.assertOwnProject(id, req.user);
+    return this.projectsService.removeAttachment(id, attachmentId);
   }
 
   @Delete(':id')

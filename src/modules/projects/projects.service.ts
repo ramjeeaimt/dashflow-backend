@@ -519,6 +519,33 @@ export class ProjectsService {
     }
   }
 
+  async addAttachment(
+    id: string,
+    attachment: {
+      id: string;
+      name: string;
+      url: string;
+      publicId?: string;
+      mimeType?: string;
+      size?: number;
+      uploadedAt?: string;
+    },
+  ): Promise<Project> {
+    const project = await this.findOneProject(id);
+    if (!project) throw new NotFoundException('Project not found');
+    const current = Array.isArray(project.attachments) ? project.attachments : [];
+    project.attachments = [...current, attachment];
+    return this.projectRepository.save(project);
+  }
+
+  async removeAttachment(id: string, attachmentId: string): Promise<Project> {
+    const project = await this.findOneProject(id);
+    if (!project) throw new NotFoundException('Project not found');
+    const current = Array.isArray(project.attachments) ? project.attachments : [];
+    project.attachments = current.filter((a) => a.id !== attachmentId);
+    return this.projectRepository.save(project);
+  }
+
   async deleteProject(id: string): Promise<void> {
     // All or nothing: a failure halfway leaves the project and its tasks as they were.
     await this.projectRepository.manager.transaction(async (manager) => {

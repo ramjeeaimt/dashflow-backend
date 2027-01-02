@@ -17,6 +17,7 @@ import { AccessControlModule } from '../access-control/access-control.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { EmployeeModule } from '../employees/employee.module';
 import { ScheduledRemindersModule } from '../scheduled-reminders/scheduled-reminders.module';
+import { CloudinaryModule } from '../cloudinary/cloudinary.module';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { ScheduledRemindersModule } from '../scheduled-reminders/scheduled-remin
     NotificationsModule,
     EmployeeModule,
     ScheduledRemindersModule,
+    CloudinaryModule,
   ],
   providers: [ProjectsService, TasksService],
   controllers: [ProjectsController, TasksController],
